@@ -42,6 +42,19 @@ ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     NVIDIA_VISIBLE_DEVICES=all
 USER keystone
 
+FROM runtime AS cuda12
+USER root
+# The CPU and GPU wheels install the same onnxruntime module.
+RUN --mount=type=bind,source=docker/cuda12-requirements.txt,target=/tmp/cuda-requirements.txt \
+    --mount=type=cache,target=/root/.cache/pip \
+    pip uninstall -y onnxruntime \
+    && pip install --only-binary=:all: -r /tmp/cuda-requirements.txt \
+    && find /usr/local/lib/python*/site-packages/nvidia -type d -name lib > /etc/ld.so.conf.d/keystone-cuda.conf \
+    && ldconfig
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    NVIDIA_VISIBLE_DEVICES=all
+USER keystone
+
 FROM runtime AS intel
 USER root
 RUN --mount=type=bind,source=docker/install-intel.sh,target=/tmp/install-intel.sh \
