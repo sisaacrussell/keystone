@@ -33,26 +33,36 @@ jobs:
           load: true
           tags: ${{ env.IMAGE }}
           labels: org.opencontainers.image.source=https://github.com/sisaacrussell/keystone
-      - name: Verify CUDA 12 packages and load ONNX Runtime
+      - name: Check CUDA 12 library imports (no GPU runtime test)
+        shell: bash
         run: |
-          # The GPU distribution intentionally replaces the CPU distribution's module;
-          # pip does not consider their distribution names interchangeable.
-          if ! report="$(docker run --rm --entrypoint python "$IMAGE" -m pip check 2>&1)"; then
+          if report="$(docker run --rm --entrypoint python "$IMAGE" -m pip check 2>&1)"; then
             printf '%s\n' "$report"
-            expected='^keystone [0-9][^ ]* requires onnxruntime, which is not installed\.
-          docker run --rm --entrypoint python "$IMAGE" -c 'import ctypes; import onnxruntime as ort; ctypes.CDLL("libcublas.so.12"); ctypes.CDLL("libcudnn.so.9"); assert "CUDAExecutionProvider" in ort.get_available_providers(); print(ort.__version__)'
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Push test image
-        run: docker push "$IMAGE"
-
-            printf '%s\n' "$report" | grep -Eq "$expected"
-            [ -z "$(printf '%s\n' "$report" | grep -Ev "$expected")" ]
+          else
+            rc=$?
+            printf '%s\n' "$report"
+            test "$rc" -eq 1
+            expected='keystone [^ ]+ requires onnxruntime, which is not installed[.]'
+            grep -Exq "$expected" <<< "$report"
+            test -z "$(grep -Evx "$expected" <<< "$report")"
           fi
           docker run --rm --entrypoint python "$IMAGE" -c 'import ctypes; import onnxruntime as ort; ctypes.CDLL("libcublas.so.12"); ctypes.CDLL("libcudnn.so.9"); assert "CUDAExecutionProvider" in ort.get_available_providers(); print(ort.__version__)'
+      - name: Verify ONNX Runtime CUDA library dependencies
+        shell: bash
+        run: |
+          docker run --rm -i --entrypoint python "$IMAGE" - <<'PY'
+          import subprocess
+          from pathlib import Path
+          import onnxruntime as ort
+
+          provider = Path(ort.__file__).parent / "capi" / "libonnxruntime_providers_cuda.so"
+          linked = subprocess.run(["ldd", str(provider)], check=True, capture_output=True, text=True).stdout
+          print(linked)
+          missing = {line.strip().split()[0] for line in linked.splitlines() if "=> not found" in line}
+          # The GitHub runner has no NVIDIA host driver. Unraid injects it at runtime.
+          if missing - {"libcuda.so.1"}:
+              raise SystemExit(f"Unresolved CUDA libraries: {sorted(missing)}")
+          PY
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
