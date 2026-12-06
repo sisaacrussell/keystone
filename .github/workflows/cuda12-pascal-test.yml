@@ -1,1 +1,46 @@
-bmFtZTogS2V5c3RvbmUgQUlPIENVREEgMTIgdGVzdCBpbWFnZQoKb246CiAgcHVzaDoKICAgIGJyYW5jaGVzOgogICAgICAtIHRlc3QvY3VkYTEyLXBhc2NhbAogICAgcGF0aHM6CiAgICAgIC0gJy5naXRodWIvd29ya2Zsb3dzL2N1ZGExMi1wYXNjYWwtdGVzdC55bWwnCgpwZXJtaXNzaW9uczoKICBjb250ZW50czogcmVhZAogIHBhY2thZ2VzOiB3cml0ZQoKY29uY3VycmVuY3k6CiAgZ3JvdXA6IGN1ZGExMi1wYXNjYWwtdGVzdC1pbWFnZQogIGNhbmNlbC1pbi1wcm9ncmVzczogZmFsc2UKCmpvYnM6CiAgYnVpbGQ6CiAgICBpZjogZ2l0aHViLnJlcG9zaXRvcnkgPT0gJ3Npc2FhY3J1c3NlbGwva2V5c3RvbmUnCiAgICBydW5zLW9uOiB1YnVudHUtbGF0ZXN0CiAgICBlbnY6CiAgICAgIElNQUdFOiBnaGNyLmlvL3Npc2FhY3J1c3NlbGwva2V5c3RvbmUtYWlvOmN1ZGExMi1wYXNjYWwtdGVzdDEKICAgIHN0ZXBzOgogICAgICAtIHVzZXM6IGFjdGlvbnMvY2hlY2tvdXRAdjQKICAgICAgLSB1c2VzOiBkb2NrZXIvc2V0dXAtYnVpbGR4LWFjdGlvbkB2MwogICAgICAtIHVzZXM6IGRvY2tlci9idWlsZC1wdXNoLWFjdGlvbkB2NgogICAgICAgIHdpdGg6CiAgICAgICAgICBjb250ZXh0OiAuCiAgICAgICAgICBmaWxlOiBkb2NrZXIvRG9ja2VyZmlsZS5haW8KICAgICAgICAgIHBsYXRmb3JtczogbGludXgvYW1kNjQKICAgICAgICAgIHRhcmdldDogY3VkYTEyCiAgICAgICAgICBsb2FkOiB0cnVlCiAgICAgICAgICB0YWdzOiAke3sgZW52LklNQUdFIH19CiAgICAgICAgICBsYWJlbHM6IG9yZy5vcGVuY29udGFpbmVycy5pbWFnZS5zb3VyY2U9aHR0cHM6Ly9naXRodWIuY29tL3Npc2FhY3J1c3NlbGwva2V5c3RvbmUKICAgICAgLSBuYW1lOiBWZXJpZnkgQ1VEQSAxMiBwYWNrYWdlcyBhbmQgbG9hZCBPTk5YIFJ1bnRpbWUKICAgICAgICBydW46IHwKICAgICAgICAgIGRvY2tlciBydW4gLS1ybSAtLWVudHJ5cG9pbnQgcHl0aG9uICIkSU1BR0UiIC1tIHBpcCBjaGVjawogICAgICAgICAgZG9ja2VyIHJ1biAtLXJtIC0tZW50cnlwb2ludCBweXRob24gIiRJTUFHRSIgLWMgJ2ltcG9ydCBjdHlwZXM7IGltcG9ydCBvbm54cnVudGltZSBhcyBvcnQ7IGN0eXBlcy5DRExMKCJsaWJjdWJsYXMuc28uMTIiKTsgY3R5cGVzLkNETEwoImxpYmN1ZG5uLnNvLjkiKTsgYXNzZXJ0ICJDVURBRXhlY3V0aW9uUHJvdmlkZXIiIGluIG9ydC5nZXRfYXZhaWxhYmxlX3Byb3ZpZGVycygpOyBwcmludChvcnQuX192ZXJzaW9uX18pJwogICAgICAtIHVzZXM6IGRvY2tlci9sb2dpbi1hY3Rpb25AdjMKICAgICAgICB3aXRoOgogICAgICAgICAgcmVnaXN0cnk6IGdoY3IuaW8KICAgICAgICAgIHVzZXJuYW1lOiAke3sgZ2l0aHViLmFjdG9yIH19CiAgICAgICAgICBwYXNzd29yZDogJHt7IHNlY3JldHMuR0lUSFVCX1RPS0VOIH19CiAgICAgIC0gbmFtZTogUHVzaCB0ZXN0IGltYWdlCiAgICAgICAgcnVuOiBkb2NrZXIgcHVzaCAiJElNQUdFIgo=
+name: Keystone AIO CUDA 12 test image
+
+on:
+  push:
+    branches:
+      - test/cuda12-pascal
+    paths:
+      - '.github/workflows/cuda12-pascal-test.yml'
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: cuda12-pascal-test-image
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'sisaacrussell/keystone'
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ghcr.io/sisaacrussell/keystone-aio:cuda12-pascal-test1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.aio
+          platforms: linux/amd64
+          target: cuda12
+          load: true
+          tags: ${{ env.IMAGE }}
+          labels: org.opencontainers.image.source=https://github.com/sisaacrussell/keystone
+      - name: Verify CUDA 12 packages and load ONNX Runtime
+        run: |
+          docker run --rm --entrypoint python "$IMAGE" -m pip check
+          docker run --rm --entrypoint python "$IMAGE" -c 'import ctypes; import onnxruntime as ort; ctypes.CDLL("libcublas.so.12"); ctypes.CDLL("libcudnn.so.9"); assert "CUDAExecutionProvider" in ort.get_available_providers(); print(ort.__version__)'
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push test image
+        run: docker push "$IMAGE"
