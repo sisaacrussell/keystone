@@ -1,6 +1,8 @@
-name: Validate Pascal CUDA 12 images
+name: Pascal CUDA 12 images
 
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -8,31 +10,40 @@ permissions:
   contents: read
 
 concurrency:
-  group: cuda12-pascal-test-image-${{ github.ref }}
+  group: cuda12-pascal-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
-    if: github.repository == 'sisaacrussell/keystone'
+    if: github.repository == 'sisaacrussell/keystone' && github.ref != 'refs/heads/main'
     strategy:
       matrix:
         file: [Dockerfile, docker/Dockerfile.aio]
     runs-on: ubuntu-latest
     env:
       IMAGE: keystone:cuda12-test
+      DOCKERFILE: ${{ matrix.file }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - &buildx
+        uses: docker/setup-buildx-action@v3
+      - &image
+        uses: docker/build-push-action@v6
         with:
           context: .
-          file: ${{ matrix.file }}
+          file: ${{ env.DOCKERFILE }}
           platforms: linux/amd64
           target: cuda12
           load: true
           tags: ${{ env.IMAGE }}
-          labels: org.opencontainers.image.source=https://github.com/sisaacrussell/keystone
-      - name: Check CUDA 12 library imports (no GPU runtime test)
+          labels: |
+            org.opencontainers.image.source=https://github.com/sisaacrussell/keystone
+            org.opencontainers.image.revision=${{ github.sha }}
+      - &imports
+        name: Check CUDA 12 library imports (no GPU runtime test)
         shell: bash
         run: |
           if report="$(docker run --rm --entrypoint python "$IMAGE" -m pip check 2>&1)"; then
@@ -46,7 +57,8 @@ jobs:
             test -z "$(grep -Evx "$expected" <<< "$report")"
           fi
           docker run --rm --entrypoint python "$IMAGE" -c 'import ctypes; import onnxruntime as ort; ctypes.CDLL("libcublas.so.12"); ctypes.CDLL("libcudnn.so.9"); assert "CUDAExecutionProvider" in ort.get_available_providers(); print(ort.__version__)'
-      - name: Verify ONNX Runtime CUDA library dependencies
+      - &libraries
+        name: Verify ONNX Runtime CUDA library dependencies
         shell: bash
         run: |
           docker run --rm -i --entrypoint python "$IMAGE" - <<'PY'
@@ -62,3 +74,33 @@ jobs:
           if missing - {"libcuda.so.1"}:
               raise SystemExit(f"Unresolved CUDA libraries: {sorted(missing)}")
           PY
+
+  publish:
+    if: >-
+      github.repository == 'sisaacrussell/keystone' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/sisaacrussell/keystone-aio:cuda-pascal
+      DOCKERFILE: docker/Dockerfile.aio
+    steps:
+      - *checkout
+      - *buildx
+      - *image
+      - *imports
+      - *libraries
+      - name: Prevent an older run from replacing the current image
+        shell: bash
+        run: |
+          head=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          test "$head" = "$GITHUB_SHA"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the tested AIO image
+        run: docker push "$IMAGE"

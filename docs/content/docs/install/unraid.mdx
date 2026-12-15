@@ -129,7 +129,7 @@ At startup, the container grants the Keystone user the numeric groups of the map
 For NVIDIA GPU acceleration on an amd64 host:
 
 1. Install the **Nvidia-Driver** plugin.
-2. Switch **Repository** to `ghcr.io/seearms/keystone-aio:latest-cuda` (or `:edge-cuda` before the next versioned release is tagged).
+2. For [Pascal GPUs](/docs/hardware/nvidia/#pascal), set **Repository** to `ghcr.io/sisaacrussell/keystone-aio:cuda-pascal`. For the stock CUDA 13 build, use `ghcr.io/seearms/keystone-aio:latest-cuda` (or `:edge-cuda` before the next versioned release is tagged).
 3. Add `--runtime=nvidia` to **Extra Parameters**.
 4. Set **Acceleration provider** (under **Show more settings**) to `cuda`.
 
@@ -145,7 +145,7 @@ The template's advanced acceleration fields use `config.yaml` when left blank. S
 
 | Field | Values |
 | --- | --- |
-| **Acceleration provider** | `auto`, `cpu`, `openvino`, `cuda`, or `migraphx`. CUDA requires the `-cuda` image and MIGraphX a compatible ONNX Runtime build. |
+| **Acceleration provider** | `auto`, `cpu`, `openvino`, `cuda`, or `migraphx`. CUDA requires a CUDA image and MIGraphX a compatible ONNX Runtime build. |
 | **OpenVINO device** | An OpenVINO device such as `GPU` or `AUTO:GPU,CPU`. |
 | **FFmpeg hardware acceleration** | `auto`, `vaapi`, or `none`, for AI Port video decode. |
 
