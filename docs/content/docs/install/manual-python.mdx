@@ -1,0 +1,110 @@
+---
+title: Manual Python
+searchTitle: Install Keystone from source with Python
+description: Run Keystone from a source checkout with Python 3.12+ and systemd, without Docker, and set up PostgreSQL with pgvector for Find Anything.
+icon: Terminal
+---
+
+Run Keystone directly from a source checkout with Python 3.12 or later, without Docker or the guided installers. This suits development and custom setups. For a managed native install on Debian or Ubuntu, with PostgreSQL and a systemd service set up for you, use the [Debian / Ubuntu installer](/docs/install/proxmox-linux/#debian-ubuntu) instead.
+
+## Requirements [#requirements]
+
+- Python 3.12 or later.
+- FFmpeg on your `PATH` (or set `ffmpeg_path` in `config.yaml`).
+- A host on the same LAN as UniFi Protect 7.3 or later, with a fixed IP address. See [What you need](/docs/install/#requirements).
+- For Find Anything search: PostgreSQL 16 or later with `pgvector`, set up as [below](#postgresql).
+
+## Install and run [#install]
+
+From a clone of the repository (`git clone https://github.com/seeARMS/keystone.git`):
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+
+keystone init --controller 192.0.2.10 --ollama http://192.0.2.20:11434 --model qwen3.5:9b
+keystone trust -c config.yaml --pin
+keystone run -c config.yaml
+```
+
+- [`keystone init`](/docs/reference/cli/#init) writes a starter `config.yaml` with your Protect controller's address, an Ollama URL and a vision model for event descriptions.
+- [`keystone trust -c config.yaml --pin`](/docs/reference/cli/#trust) fetches Protect's TLS certificates and saves their SHA-256 fingerprints to the state directory.
+- [`keystone run -c config.yaml`](/docs/reference/cli/#run) starts Keystone.
+
+Add the `mqtt` extra (`pip install -e ".[dev,mqtt]"`) if you want MQTT notifications. Every setting is described in the [configuration reference](/docs/reference/configuration/).
+
+## Find Anything database [#postgresql]
+
+For Find Anything search on Protect 7.3+ without Docker Compose:
+
+1. Install PostgreSQL 16+ with `pgvector`.
+2. Enable TLS (`ssl = on`).
+3. Run [`docker/init-protect-db.sql`](https://github.com/seeARMS/keystone/blob/main/docker/init-protect-db.sql) as a PostgreSQL superuser. It creates the `unifi-protect` role and database with the `vector`, `pg_trgm` and `intarray` extensions, and the `keystone` role that rotates the `unifi-protect` password.
+4. Set `device.sync_postgres_password: true` in `config.yaml`, so Keystone copies the password Protect sets during adoption to the `unifi-protect` role.
+
+```yaml title="config.yaml"
+device:
+  sync_postgres_password: true
+  # postgres_admin_url: postgresql:///postgres?host=/var/run/postgresql
+```
+
+`device.postgres_admin_url` is the libpq connection string Keystone uses for that sync, normally as the `keystone` role. The Linux installer sets `postgresql:///postgres?host=/var/run/postgresql` and runs Keystone as the `keystone` OS user, so it connects over PostgreSQL's local socket. Left blank on Linux, Keystone runs `psql` as the `postgres` OS user through `su`, which needs root.
+
+Protect connects to Keystone's address on TCP `5432` as `unifi-protect`, over TLS, from the controller's IP. The Linux installer restricts it with a `pg_hba.conf` rule like the one below. Place rules for any additional source addresses (`controller.trusted_peers`) before the relevant rejection rules. [Use an existing PostgreSQL server](/docs/networking/external-postgresql/) shows a complete rule set.
+
+```text title="pg_hba.conf"
+hostssl unifi-protect   unifi-protect   192.0.2.10/32   scram-sha-256
+```
+
+## Run as a systemd service [#systemd]
+
+The [Debian / Ubuntu installer](/docs/install/proxmox-linux/#debian-ubuntu) writes a hardened unit to `/etc/systemd/system/keystone.service`. A minimal unit for a manual install, based on it, looks like this. Replace the paths with your virtual environment and config, and create the `keystone` user first.
+
+```ini title="/etc/systemd/system/keystone.service"
+[Unit]
+Description=Keystone, a virtual AI Key and AI Port for UniFi Protect
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+
+[Service]
+User=keystone
+Group=keystone
+Environment=KEYSTONE_CONFIG=/etc/keystone/config.yaml
+Environment=KEYSTONE_STATE_DIR=/var/lib/keystone
+# Find Anything password sync over PostgreSQL's local socket, as the installer does
+Environment=KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD=true
+Environment="KEYSTONE_DEVICE_POSTGRES_ADMIN_URL=postgresql:///postgres?host=/var/run/postgresql"
+ExecStart=/opt/keystone/.venv/bin/keystone run
+Restart=on-failure
+RestartSec=5
+StateDirectory=keystone
+StateDirectoryMode=0700
+# Binds the AI Port's adoption port, 443, without running as root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The two `KEYSTONE_DEVICE_*` lines match the installer's unit and take the place of the `device.sync_postgres_password` and `device.postgres_admin_url` settings above; drop them if you set those in `config.yaml` or don't use Find Anything. Then enable the service:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now keystone
+journalctl -u keystone -f
+```
+
+## Adopt and adopt across VLANs [#adopt]
+
+Adopt the **AI Key** in **UniFi Protect → UniFi Devices** and turn on the features you want. See [After adopting in Protect](/docs/after-adoption/).
+
+If Keystone is on a different VLAN from Protect, send one discovery packet with Protect's UDP discovery port:
+
+```bash
+keystone announce -c config.yaml --port <PROTECT_UDP_PORT>
+```
+
+[Adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vlans) explains how to find the port, and the alternative `device.discovery_controller_port` setting.

@@ -23,6 +23,7 @@ from keystone.auth import (
 )
 from keystone.config import Config
 from keystone.control import CommandError, ControlService, DeviceStateStore
+from keystone.postgres import build_psql_command
 
 
 def test_sha512_crypt_drepper_reference_vectors():
@@ -86,7 +87,7 @@ async def test_control_rotates_password_even_if_pg_sync_fails_and_uses_pgpasswor
     cfg.resolve_defaults()
 
     # Password must go into PGPASSWORD env, never on psql argv
-    cmd, env = ControlService._build_psql_command(cfg.device.postgres_admin_url, "psql")
+    cmd, env = build_psql_command(cfg.device.postgres_admin_url, "psql")
     assert all("s3cr" not in arg for arg in cmd)
     assert cmd[:2] == ["psql", "postgresql://postgres@127.0.0.1:5432/postgres"]
     assert env is not None and env["PGPASSWORD"] == "s3cr@t!"

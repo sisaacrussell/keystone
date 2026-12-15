@@ -1,0 +1,363 @@
+---
+title: Configuration overview
+searchTitle: Keystone Configuration Reference (config.yaml & Environment Variables)
+description: Where config.yaml lives, how to apply changes, how KEYSTONE_* environment overrides work, and links to every config section.
+icon: Settings
+---
+
+Keystone reads its settings from a YAML file, `config.yaml`. Start from the annotated [config.example.yaml](https://github.com/seeARMS/keystone/blob/main/config.example.yaml). Where the sample config sets a value other than the code default, the section tables say so. The guided installers prompt for feature choices, and the [Home Assistant OS app](/docs/install/home-assistant/) has its own defaults.
+
+<Cards>
+  <Card icon="Server" title="Core, controller & integrations" href="/docs/reference/configuration/core/" description="Top-level settings, controller, device, web dashboard, notifier, cameras and vehicles." />
+  <Card icon="Camera" title="Virtual AI Port (aiport)" href="/docs/reference/configuration/aiport/" description="Adoption, YOLOX detection, ONVIF motion events, speech VAD, Smart Audio alarms, animals and packages." />
+  <Card icon="Sparkles" title="Vision, embeddings & search" href="/docs/reference/configuration/vision-and-search/" description="VLM caption providers, prompts, budgets, Find Anything CLIP embeddings and query languages." />
+  <Card icon="Cpu" title="Acceleration, faces, LPR & speech" href="/docs/reference/configuration/models-and-hardware/" description="OpenVINO, CUDA, CoreML, MIGraphX, VA-API, face recognition, Enhance Face, Whisper STT and LPR." />
+</Cards>
+
+## Where config.yaml lives [#location]
+
+| Install method | Path |
+| --- | --- |
+| Docker Compose | `./config.yaml` in your Compose directory (mounted read-only in the container at `/config/config.yaml`) |
+| Linux / Proxmox LXC | `/etc/keystone/config.yaml` |
+| macOS Homebrew | `$(brew --prefix)/etc/keystone/config.yaml` |
+| Unraid | `/mnt/user/appdata/keystone/config.yaml` |
+| Home Assistant OS | `/data/config.yaml` inside the app. See [Advanced settings](/docs/install/home-assistant/#advanced-settings) to edit it. |
+| `keystone-aio` image | `/data/config.yaml` in the container |
+| Manual Python install | The file you pass with `-c` (for example `config.yaml` from [`keystone init`](/docs/reference/cli/#init)) |
+
+The Home Assistant app and the `keystone-aio` image write the full sample configuration to `/data/config.yaml` on first start if the file does not exist. Every option on the Home Assistant **Configuration** tab overrides the matching field in `/data/config.yaml` on startup.
+
+## Applying changes [#applying-changes]
+
+After editing `config.yaml`, restart Keystone. Protect picks up newly enabled features automatically, with no re-adoption. See [feature defaults](/docs/after-adoption/#feature-defaults) for what is on by default and what to turn on in Protect.
+
+<Tabs items={['Docker Compose', 'Linux / Proxmox LXC', 'macOS', 'Unraid', 'Home Assistant OS']}>
+<Tab value="Docker Compose">
+
+```bash
+docker compose restart
+```
+
+</Tab>
+<Tab value="Linux / Proxmox LXC">
+
+```bash
+systemctl restart keystone
+```
+
+</Tab>
+<Tab value="macOS">
+
+```bash
+# System LaunchDaemon
+sudo launchctl kickstart -k system/com.seearms.keystone
+
+# Homebrew user service
+brew services restart keystone
+```
+
+For system LaunchDaemons, rerun `install-daemons` with your original flags if AI Port settings changed.
+
+</Tab>
+<Tab value="Unraid">
+
+Restart the Keystone container in the Unraid web UI.
+
+</Tab>
+<Tab value="Home Assistant OS">
+
+Restart Keystone from **Settings → Apps → Keystone → Info**.
+
+</Tab>
+</Tabs>
+
+## How Keystone reads the file [#loading]
+
+- **Unknown keys:** Keystone ignores unknown YAML settings and logs a warning at startup that identifies each one by its full dotted key, such as `Ignoring unknown YAML key 'acceleration.ffmpeg_transcod'`. Unknown keys inside a `cameras:` entry are reported as `cameras.<camera-id>.<setting>`.
+- **Invalid values:** Keystone checks values at startup and stops with an error that names the key, for example `lpr.threads must be between 1 and 16`. The file must be a YAML mapping, and a config path that does not exist fails with `Config file not found`.
+- **Environment variables:** `KEYSTONE_*` variables override the file. `keystone run` logs each override at startup. See [Environment variables](#environment-variables).
+- **`${VAR}` references:** Only `vision.api_key` accepts a reference in the form `"${VAR}"`. Keystone resolves it at startup and reports a missing or empty variable by name. For ONVIF motion sources, `password_env` takes the name of a variable instead. Other secrets, such as `controller.api_key`, `stt.api_key`, `lpr.openai_api_key` and `notifier.mqtt_password`, are literal values. To keep them out of the file, set their `KEYSTONE_*` variables.
+- **YAML quoting:** YAML reads unquoted `no`, `yes`, `on` and `off` as booleans. Quote them where a text value is meant, such as `vision.language: "no"` or `aiport.camera_motion_events: "off"`.
+- **Paths:** `<state_dir>` in the defaults below means the resolved `state_dir`. Empty model and cache directories default to folders under it.
+
+## Environment variables [#environment-variables]
+
+Container templates, Compose files, the Home Assistant app and the Linux systemd unit set `KEYSTONE_*` environment variables. Each one overrides one `config.yaml` key, after the file is read.
+
+**Naming.** Most names are `KEYSTONE_` followed by the section and key in upper case, joined with underscores: `controller.host` is `KEYSTONE_CONTROLLER_HOST`, and `search.translation.cache_size` is `KEYSTONE_SEARCH_TRANSLATION_CACHE_SIZE`. Keystone does not derive names automatically. It reads an explicit list (below), so only keys in that list have a variable. Keys marked — in the section tables can only be set in `config.yaml`, for example `cameras`, `vehicles`, `aiport.camera_motion_events`, `aiport.onvif_motion_sources`, `aiport.confidence_threshold`, `vision.custom_prompt`, `vision.extra_body`, `vision.max_tokens`, `faces.detector` and `faces.recognizer`.
+
+These names don't follow the pattern:
+
+| Key | Variable |
+| --- | --- |
+| `state_dir`, `log_level`, `ffmpeg_path` | `KEYSTONE_STATE_DIR`, `KEYSTONE_LOG_LEVEL`, `KEYSTONE_FFMPEG_PATH` |
+| `acceleration.*` | `KEYSTONE_ACCEL_*`, for example `KEYSTONE_ACCEL_PROVIDER` and `KEYSTONE_ACCEL_ENABLED` |
+| `acceleration.openvino_precision` | `KEYSTONE_ACCEL_PRECISION` |
+| `controller.control_profile` | `KEYSTONE_CONTROLLER_PROFILE` |
+| `controller.control_fingerprint` | `KEYSTONE_CONTROLLER_FINGERPRINT` |
+| `vision.timeout_seconds` | `KEYSTONE_VISION_TIMEOUT` |
+| `vision.cross_camera_context_seconds` | `KEYSTONE_VISION_CROSS_CAMERA_SECONDS` |
+| `embeddings.retroactive_processing` | `KEYSTONE_EMBEDDINGS_RETROACTIVE` |
+| `stt.timeout_seconds` | `KEYSTONE_STT_TIMEOUT` |
+| `lpr.openai_timeout_seconds` | `KEYSTONE_LPR_OPENAI_TIMEOUT` |
+| `notifier.webhook_url` | `KEYSTONE_WEBHOOK_URL` |
+| `notifier.mqtt_host`, `mqtt_port`, `mqtt_username`, `mqtt_password`, `mqtt_topic_prefix` | `KEYSTONE_MQTT_HOST`, `KEYSTONE_MQTT_PORT`, `KEYSTONE_MQTT_USERNAME`, `KEYSTONE_MQTT_PASSWORD`, `KEYSTONE_MQTT_TOPIC_PREFIX` |
+
+**Values.**
+
+- An empty variable is ignored, so a blank template field keeps the `config.yaml` value. On Unraid, leave optional fields blank to use the matching values from `config.yaml`.
+- Booleans: `1`, `true`, `yes` and `on` (any case) mean true. Any other value means false. The `KEYSTONE_SEARCH_TRANSLATION_ENABLED` and `KEYSTONE_SEARCH_TRANSLATION_FALLBACK_TO_ORIGINAL` booleans accept only `1`, `true`, `yes`, `on`, `0`, `false`, `no` or `off`, and stop Keystone otherwise.
+- Lists are comma-separated: `KEYSTONE_CONTROLLER_TRUSTED_PEERS`, `KEYSTONE_VISION_CAPTION_OBJECT_TYPES`, `KEYSTONE_VISION_ALLOWED_CAMERAS`, `KEYSTONE_ACCEL_CPU_MODELS`, `KEYSTONE_LPR_PLATE_FORMATS`, `KEYSTONE_WEB_ALLOWED_CLIENTS` and `KEYSTONE_AIPORT_MOTION_CROP_TYPES`, which also accepts a YAML list such as `[animal, person]`. The animal prompt variables take a YAML list, for example `KEYSTONE_AIPORT_ANIMAL_CLIP_POSITIVE_PROMPTS='["a photo of a bird", "a photo of a deer"]'`.
+- Unraid sends a dropdown's whole option list when its value is empty, as older templates' blank-first provider fields did. Keystone ignores a value containing `|` for boolean variables and for `KEYSTONE_VISION_PROVIDER`, `KEYSTONE_ACCEL_PROVIDER`, `KEYSTONE_ACCEL_FFMPEG_HWACCEL` and `KEYSTONE_WEB_BIND_HOST`, and logs `Ignoring KEYSTONE_... because its value looks like an Unraid option list. Using <key> from config.yaml.` (or `from its default.`).
+
+**Startup log.** `keystone run` logs one line for each variable that changes a value, naming the key, the variable and the value it replaced:
+
+```text
+controller.host=192.0.2.10 from KEYSTONE_CONTROLLER_HOST (config.yaml: 192.168.1.1)
+web.bind_host=0.0.0.0 from KEYSTONE_WEB_BIND_HOST (default: 127.0.0.1)
+```
+
+API keys, passwords, tokens, `device.postgres_admin_url` and `notifier.webhook_url` are logged as `***`, and credentials are removed from other URLs.
+
+**Variables your install already sets.** These win over `config.yaml`:
+
+| Install | Variables |
+| --- | --- |
+| Docker Compose (`docker-compose.yml`) | `KEYSTONE_CONFIG=/config/config.yaml`, `KEYSTONE_STATE_DIR=/state`, `KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD=true`, `KEYSTONE_DEVICE_POSTGRES_ADMIN_URL=postgresql://postgres@127.0.0.1:5432/postgres` (psql reads the password from `PGPASSWORD`), plus `KEYSTONE_CONTROLLER_API_KEY`, `KEYSTONE_CONTROLLER_API_FINGERPRINT`, `KEYSTONE_CONTROLLER_TRUSTED_PEERS` and `KEYSTONE_DEVICE_ADVERTISE_IP` passed through from `.env` |
+| `keystone` image | `KEYSTONE_STATE_DIR=/state` |
+| `keystone-aio` image (Unraid, Home Assistant) | `KEYSTONE_CONFIG=/data/config.yaml`, `KEYSTONE_STATE_DIR=/data/state`, `KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD=true`, `KEYSTONE_DEVICE_POSTGRES_ADMIN_URL=postgresql:///postgres?host=/run/postgresql` |
+| Linux / Proxmox LXC (systemd unit) | `KEYSTONE_CONFIG=/etc/keystone/config.yaml`, `KEYSTONE_STATE_DIR=/var/lib/keystone`, `KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD=true`, `KEYSTONE_DEVICE_POSTGRES_ADMIN_URL` |
+
+**Other `KEYSTONE_*` variables.** These are not `config.yaml` overrides:
+
+| Variable | Used by | Purpose |
+| --- | --- | --- |
+| `KEYSTONE_CONFIG` | `keystone` CLI and daemon | Config file path when `-c` is not given |
+| `KEYSTONE_MACOS_PREVENT_SLEEP` | `keystone run` on macOS | `false` (or `0`, `no`, `off`) opts out of the idle-sleep assertion Keystone holds while running |
+| `KEYSTONE_ACCEL` | `install.sh`, `proxmox-lxc.sh` | Installer runtime choice: `cpu`, `intel` (`openvino` is an alias), `cuda` or `auto`. See [GPU acceleration](/docs/install/proxmox-linux/#gpu-acceleration). |
+| `KEYSTONE_POSTGRES_HOST`, `KEYSTONE_POSTGRES_PORT`, `KEYSTONE_POSTGRES_USER`, `KEYSTONE_POSTGRES_PASSWORD` | `keystone-aio` | Use an existing PostgreSQL server. External mode takes precedence over `KEYSTONE_DEVICE_POSTGRES_ADMIN_URL`. See [External PostgreSQL](/docs/networking/external-postgresql/). |
+| `KEYSTONE_IMAGE_TAG`, `KEYSTONE_CONTROLLER_IP`, `KEYSTONE_PG_ADMIN_PASSWORD`, `KEYSTONE_CONFIG_GID`, `KEYSTONE_RENDER_GID` | Compose `.env` | Image tag (`latest`, `edge` or a version, see [pinning versions](/docs/install/docker/#pinning-versions)), Protect's IP for PostgreSQL rules, the PostgreSQL admin password, the group that reads `config.yaml`, and the render device's group for the Intel override |
+| `KEYSTONE_AIPORT_PARENT_IFACE`, `KEYSTONE_AIPORT_SUBNET`, `KEYSTONE_AIPORT_GATEWAY`, `KEYSTONE_AIPORT_IP`, `KEYSTONE_AIPORT_CONTAINER`, `KEYSTONE_AIPORT_WEB_ENABLED`, `KEYSTONE_AIPORT_WEB_BIND_HOST` | `docker-compose.aiport.yml` `.env` | Macvlan network and container settings for an extra AI-Port-only instance. The last two feed `KEYSTONE_WEB_ENABLED` and `KEYSTONE_WEB_BIND_HOST`. See [multiple AI Ports](/docs/features/third-party-cameras/#multiple-ai-ports). |
+
+The Linux installers also read install-time variables such as `KEYSTONE_REF`, `KEYSTONE_VLAN` and `KEYSTONE_CONTROLLER_IP`. They are listed at the top of [scripts/install.sh](https://github.com/seeARMS/keystone/blob/main/scripts/install.sh) and [scripts/proxmox-lxc.sh](https://github.com/seeARMS/keystone/blob/main/scripts/proxmox-lxc.sh).
+
+### All override variables [#all-variables]
+
+<Accordions>
+<Accordion title="Full list of KEYSTONE_* override variables">
+
+| Variable | Key | Value |
+| --- | --- | --- |
+| `KEYSTONE_STATE_DIR` | `state_dir` | path |
+| `KEYSTONE_FFMPEG_PATH` | `ffmpeg_path` | text |
+| `KEYSTONE_LOG_LEVEL` | `log_level` | text |
+| `KEYSTONE_CONTROLLER_HOST` | `controller.host` | text |
+| `KEYSTONE_CONTROLLER_TRUSTED_PEERS` | `controller.trusted_peers` | comma-separated list |
+| `KEYSTONE_CONTROLLER_CONTROL_PORT` | `controller.control_port` | integer |
+| `KEYSTONE_CONTROLLER_SEARCH_PORT` | `controller.search_port` | integer |
+| `KEYSTONE_CONTROLLER_MEDIA_PORT` | `controller.media_port` | integer |
+| `KEYSTONE_CONTROLLER_PROFILE` | `controller.control_profile` | text |
+| `KEYSTONE_CONTROLLER_FINGERPRINT` | `controller.control_fingerprint` | text |
+| `KEYSTONE_CONTROLLER_SEARCH_FINGERPRINT` | `controller.search_fingerprint` | text |
+| `KEYSTONE_CONTROLLER_API_KEY` | `controller.api_key` | text |
+| `KEYSTONE_CONTROLLER_API_FINGERPRINT` | `controller.api_fingerprint` | text |
+| `KEYSTONE_CONTROLLER_AUTO_PIN_TLS` | `controller.auto_pin_tls` | boolean |
+| `KEYSTONE_DEVICE_ENABLED` | `device.enabled` | boolean |
+| `KEYSTONE_DEVICE_HOSTNAME` | `device.hostname` | text |
+| `KEYSTONE_DEVICE_MAC` | `device.mac` | text |
+| `KEYSTONE_DEVICE_ADVERTISE_IP` | `device.advertise_ip` | text |
+| `KEYSTONE_DEVICE_BIND_HOST` | `device.bind_host` | text |
+| `KEYSTONE_DEVICE_MGMT_PORT` | `device.mgmt_port` | integer |
+| `KEYSTONE_DEVICE_DISCOVERY_ENABLED` | `device.discovery_enabled` | boolean |
+| `KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT` | `device.discovery_controller_port` | integer |
+| `KEYSTONE_DEVICE_USERNAME` | `device.username` | text |
+| `KEYSTONE_DEVICE_PASSWORD` | `device.password` | text |
+| `KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD` | `device.sync_postgres_password` | boolean |
+| `KEYSTONE_DEVICE_PSQL_PATH` | `device.psql_path` | text |
+| `KEYSTONE_DEVICE_POSTGRES_ADMIN_URL` | `device.postgres_admin_url` | text |
+| `KEYSTONE_AIPORT_ENABLED` | `aiport.enabled` | boolean |
+| `KEYSTONE_AIPORT_HOSTNAME` | `aiport.hostname` | text |
+| `KEYSTONE_AIPORT_MAC` | `aiport.mac` | text |
+| `KEYSTONE_AIPORT_BIND_HOST` | `aiport.bind_host` | text |
+| `KEYSTONE_AIPORT_ADVERTISE_IP` | `aiport.advertise_ip` | text |
+| `KEYSTONE_AIPORT_MGMT_PORT` | `aiport.mgmt_port` | integer |
+| `KEYSTONE_AIPORT_RESTREAM_TLS` | `aiport.restream_tls` | boolean |
+| `KEYSTONE_AIPORT_DETECTOR_VARIANT` | `aiport.detector_variant` | text |
+| `KEYSTONE_AIPORT_REENTRY_SECONDS` | `aiport.reentry_seconds` | number |
+| `KEYSTONE_AIPORT_THUMBNAIL_PRIORITY` | `aiport.thumbnail_priority` | comma-separated list |
+| `KEYSTONE_AIPORT_DETECT_FPS` | `aiport.detect_fps` | number |
+| `KEYSTONE_AIPORT_CAMERA_CLOCK` | `aiport.camera_clock` | text |
+| `KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH` | `aiport.analyze_max_width` | integer |
+| `KEYSTONE_AIPORT_SNAPSHOT_MAX_WIDTH` | `aiport.snapshot_max_width` | integer |
+| `KEYSTONE_AIPORT_MOTION_CROPS` | `aiport.motion_crops` | integer |
+| `KEYSTONE_AIPORT_MOTION_CROP_TYPES` | `aiport.motion_crop_types` | comma-separated list |
+| `KEYSTONE_AIPORT_MOTION_CROP_CLIP_ANIMALS` | `aiport.motion_crop_clip_animals` | boolean |
+| `KEYSTONE_AIPORT_AUDIO_VAD_ENABLED` | `aiport.audio_vad_enabled` | boolean |
+| `KEYSTONE_AIPORT_AUDIO_VAD_MODEL_DIR` | `aiport.audio_vad_model_dir` | text |
+| `KEYSTONE_AIPORT_AUDIO_VAD_AUTO_DOWNLOAD` | `aiport.audio_vad_auto_download` | boolean |
+| `KEYSTONE_AIPORT_AUDIO_VAD_THREADS` | `aiport.audio_vad_threads` | integer |
+| `KEYSTONE_AIPORT_AUDIO_VAD_THRESHOLD` | `aiport.audio_vad_threshold` | number |
+| `KEYSTONE_AIPORT_AUDIO_VAD_MIN_SPEECH_MS` | `aiport.audio_vad_min_speech_ms` | integer |
+| `KEYSTONE_AIPORT_AUDIO_VAD_HANGOVER_MS` | `aiport.audio_vad_hangover_ms` | integer |
+| `KEYSTONE_AIPORT_AUDIO_VAD_MAX_EVENT_SECONDS` | `aiport.audio_vad_max_event_seconds` | number |
+| `KEYSTONE_AIPORT_AUDIO_VAD_MIN_DBFS` | `aiport.audio_vad_min_dbfs` | number |
+| `KEYSTONE_AIPORT_AUDIO_VAD_YAMNET_VERIFY` | `aiport.audio_vad_yamnet_verify` | boolean |
+| `KEYSTONE_AIPORT_AUDIO_VAD_YAMNET_THRESHOLD` | `aiport.audio_vad_yamnet_threshold` | number |
+| `KEYSTONE_AIPORT_AUDIO_ALARMS_ENABLED` | `aiport.audio_alarms_enabled` | boolean |
+| `KEYSTONE_AIPORT_AUDIO_ALARMS_MODEL_DIR` | `aiport.audio_alarms_model_dir` | text |
+| `KEYSTONE_AIPORT_AUDIO_ALARMS_AUTO_DOWNLOAD` | `aiport.audio_alarms_auto_download` | boolean |
+| `KEYSTONE_AIPORT_AUDIO_ALARMS_THREADS` | `aiport.audio_alarms_threads` | integer |
+| `KEYSTONE_AIPORT_AUDIO_ALARMS_THRESHOLD` | `aiport.audio_alarms_threshold` | number |
+| `KEYSTONE_AIPORT_AUDIO_ALARMS_HOP_MS` | `aiport.audio_alarms_hop_ms` | integer |
+| `KEYSTONE_AIPORT_AUDIO_ALARMS_HANGOVER_MS` | `aiport.audio_alarms_hangover_ms` | integer |
+| `KEYSTONE_AIPORT_AUDIO_ALARMS_COOLDOWN_MS` | `aiport.audio_alarms_cooldown_ms` | integer |
+| `KEYSTONE_AIPORT_AUDIO_ALARMS_MAX_EVENT_SECONDS` | `aiport.audio_alarms_max_event_seconds` | number |
+| `KEYSTONE_AIPORT_AUDIO_ALARMS_MIN_DBFS` | `aiport.audio_alarms_min_dbfs` | number |
+| `KEYSTONE_AIPORT_FLV_AUDIO_HEADER_TIMEOUT` | `aiport.flv_audio_header_timeout` | number |
+| `KEYSTONE_AIPORT_SUBSTREAM_DISCOVERY` | `aiport.substream_discovery` | boolean |
+| `KEYSTONE_AIPORT_ANIMAL_CLIP_VERIFY` | `aiport.animal_clip_verify` | boolean |
+| `KEYSTONE_AIPORT_ANIMAL_CLIP_MIN_MARGIN` | `aiport.animal_clip_min_margin` | number |
+| `KEYSTONE_AIPORT_ANIMAL_CLIP_TIMEOUT_SECONDS` | `aiport.animal_clip_timeout_seconds` | number |
+| `KEYSTONE_AIPORT_ANIMAL_CLIP_CACHE_SECONDS` | `aiport.animal_clip_cache_seconds` | number |
+| `KEYSTONE_AIPORT_ANIMAL_CLIP_POSITIVE_PROMPTS` | `aiport.animal_clip_positive_prompts` | YAML list |
+| `KEYSTONE_AIPORT_ANIMAL_CLIP_NEGATIVE_PROMPTS` | `aiport.animal_clip_negative_prompts` | YAML list |
+| `KEYSTONE_AIPORT_PACKAGE_ENABLED` | `aiport.package_enabled` | boolean |
+| `KEYSTONE_AIPORT_PACKAGE_QUANTIZATION` | `aiport.package_quantization` | text |
+| `KEYSTONE_AIPORT_PACKAGE_MODEL_DIR` | `aiport.package_model_dir` | text |
+| `KEYSTONE_AIPORT_PACKAGE_AUTO_DOWNLOAD` | `aiport.package_auto_download` | boolean |
+| `KEYSTONE_AIPORT_PACKAGE_CONFIDENCE_THRESHOLD` | `aiport.package_confidence_threshold` | number |
+| `KEYSTONE_AIPORT_PACKAGE_CLIP_VERIFY` | `aiport.package_clip_verify` | boolean |
+| `KEYSTONE_AIPORT_PACKAGE_CLIP_MIN_MARGIN` | `aiport.package_clip_min_margin` | number |
+| `KEYSTONE_AIPORT_PACKAGE_SCAN_INTERVAL_SECONDS` | `aiport.package_scan_interval_seconds` | number |
+| `KEYSTONE_AIPORT_PACKAGE_THREADS` | `aiport.package_threads` | integer |
+| `KEYSTONE_VISION_PROVIDER` | `vision.provider` | text |
+| `KEYSTONE_VISION_BASE_URL` | `vision.base_url` | text |
+| `KEYSTONE_VISION_MODEL` | `vision.model` | text |
+| `KEYSTONE_VISION_DEVICE` | `vision.device` | text |
+| `KEYSTONE_VISION_MODEL_DIR` | `vision.model_dir` | text |
+| `KEYSTONE_VISION_AUTO_DOWNLOAD` | `vision.auto_download` | boolean |
+| `KEYSTONE_VISION_LANGUAGE` | `vision.language` | text |
+| `KEYSTONE_VISION_API_KEY` | `vision.api_key` | text |
+| `KEYSTONE_VISION_KEEP_ALIVE` | `vision.keep_alive` | text |
+| `KEYSTONE_VISION_TIMEOUT` | `vision.timeout_seconds` | number |
+| `KEYSTONE_VISION_PROCESS_PAST_DEADLINE` | `vision.process_past_deadline` | boolean |
+| `KEYSTONE_VISION_CAPTION_OBJECT_TYPES` | `vision.caption_object_types` | comma-separated list |
+| `KEYSTONE_VISION_ALLOWED_CAMERAS` | `vision.allowed_cameras` | comma-separated list |
+| `KEYSTONE_VISION_MAX_FRAMES` | `vision.max_frames` | integer |
+| `KEYSTONE_VISION_FRAME_LAYOUT` | `vision.frame_layout` | text |
+| `KEYSTONE_VISION_MULTIMODAL_CONTENT_ORDER` | `vision.multimodal_content_order` | text |
+| `KEYSTONE_VISION_STRUCTURED_OUTPUT` | `vision.structured_output` | text |
+| `KEYSTONE_VISION_CROSS_CAMERA_SECONDS` | `vision.cross_camera_context_seconds` | integer |
+| `KEYSTONE_VISION_CROSS_CAMERA_MIN_SIMILARITY` | `vision.cross_camera_min_similarity` | number |
+| `KEYSTONE_VISION_CROSS_CAMERA_RELAXED_SIMILARITY` | `vision.cross_camera_relaxed_similarity` | number |
+| `KEYSTONE_VISION_CROSS_CAMERA_MAX_SIGHTINGS` | `vision.cross_camera_max_sightings` | integer |
+| `KEYSTONE_ACCEL_ENABLED` | `acceleration.enabled` | boolean |
+| `KEYSTONE_ACCEL_PROVIDER` | `acceleration.provider` | text |
+| `KEYSTONE_ACCEL_CPU_MODELS` | `acceleration.cpu_models` | comma-separated list |
+| `KEYSTONE_ACCEL_OPENVINO_DEVICE` | `acceleration.openvino_device` | text |
+| `KEYSTONE_ACCEL_OPENVINO_CACHE_DIR` | `acceleration.openvino_cache_dir` | text |
+| `KEYSTONE_ACCEL_PRECISION` | `acceleration.openvino_precision` | text |
+| `KEYSTONE_ACCEL_COREML_COMPUTE_UNITS` | `acceleration.coreml_compute_units` | text |
+| `KEYSTONE_ACCEL_COREML_MODEL_FORMAT` | `acceleration.coreml_model_format` | text |
+| `KEYSTONE_ACCEL_COREML_CACHE_DIR` | `acceleration.coreml_cache_dir` | text |
+| `KEYSTONE_ACCEL_MIGRAPHX_PRECISION` | `acceleration.migraphx_precision` | text |
+| `KEYSTONE_ACCEL_MIGRAPHX_CACHE_DIR` | `acceleration.migraphx_cache_dir` | text |
+| `KEYSTONE_ACCEL_OPENVINO_GPU_LARGE_ALLOCATIONS` | `acceleration.openvino_gpu_large_allocations` | boolean |
+| `KEYSTONE_ACCEL_FFMPEG_HWACCEL` | `acceleration.ffmpeg_hwaccel` | text |
+| `KEYSTONE_ACCEL_FFMPEG_DEVICE` | `acceleration.ffmpeg_device` | text |
+| `KEYSTONE_ACCEL_FFMPEG_TRANSCODE` | `acceleration.ffmpeg_transcode` | text |
+| `KEYSTONE_ACCEL_FFMPEG_TRANSCODE_RC_MODE` | `acceleration.ffmpeg_transcode_rc_mode` | text |
+| `KEYSTONE_ACCEL_FFMPEG_TRANSCODE_QP` | `acceleration.ffmpeg_transcode_qp` | integer |
+| `KEYSTONE_SEARCH_LANGUAGE` | `search.language` | text |
+| `KEYSTONE_SEARCH_AUTO_DEFAULT_LANGUAGE` | `search.auto_default_language` | text |
+| `KEYSTONE_SEARCH_TRANSLATION_ENABLED` | `search.translation.enabled` | boolean |
+| `KEYSTONE_SEARCH_TRANSLATION_BACKEND` | `search.translation.backend` | text |
+| `KEYSTONE_SEARCH_TRANSLATION_FALLBACK_TO_ORIGINAL` | `search.translation.fallback_to_original` | boolean |
+| `KEYSTONE_SEARCH_TRANSLATION_TIMEOUT_SECONDS` | `search.translation.timeout_seconds` | number |
+| `KEYSTONE_SEARCH_TRANSLATION_CACHE_SIZE` | `search.translation.cache_size` | integer |
+| `KEYSTONE_SEARCH_TRANSLATION_OLLAMA_BASE_URL` | `search.translation.ollama.base_url` | text |
+| `KEYSTONE_SEARCH_TRANSLATION_OLLAMA_MODEL` | `search.translation.ollama.model` | text |
+| `KEYSTONE_EMBEDDINGS_ENABLED` | `embeddings.enabled` | boolean |
+| `KEYSTONE_EMBEDDINGS_BACKEND` | `embeddings.backend` | text |
+| `KEYSTONE_EMBEDDINGS_MODEL` | `embeddings.model` | text |
+| `KEYSTONE_EMBEDDINGS_MODEL_DIR` | `embeddings.model_dir` | text |
+| `KEYSTONE_EMBEDDINGS_AUTO_DOWNLOAD` | `embeddings.auto_download` | boolean |
+| `KEYSTONE_EMBEDDINGS_THREADS` | `embeddings.threads` | integer |
+| `KEYSTONE_EMBEDDINGS_QUANTIZATION` | `embeddings.quantization` | text |
+| `KEYSTONE_EMBEDDINGS_COREAI_VISION_MODEL` | `embeddings.coreai_vision_model` | text |
+| `KEYSTONE_EMBEDDINGS_COREAI_PYTHON` | `embeddings.coreai_python` | text |
+| `KEYSTONE_EMBEDDINGS_LAZY_TEXT_MODEL` | `embeddings.lazy_text_model` | boolean |
+| `KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS` | `embeddings.text_model_idle_unload_seconds` | integer |
+| `KEYSTONE_EMBEDDINGS_RETROACTIVE` | `embeddings.retroactive_processing` | boolean |
+| `KEYSTONE_EMBEDDINGS_RETROACTIVE_MAX_QUEUED` | `embeddings.retroactive_max_queued` | integer |
+| `KEYSTONE_EMBEDDINGS_RETROACTIVE_BATCH_DELAY_MS` | `embeddings.retroactive_batch_delay_ms` | integer |
+| `KEYSTONE_FACES_ENABLED` | `faces.enabled` | boolean |
+| `KEYSTONE_FACES_GALLERY_DIR` | `faces.gallery_dir` | text |
+| `KEYSTONE_FACES_MODEL_DIR` | `faces.model_dir` | text |
+| `KEYSTONE_FACES_AUTO_DOWNLOAD` | `faces.auto_download` | boolean |
+| `KEYSTONE_FACES_THREADS` | `faces.threads` | integer |
+| `KEYSTONE_FACES_MIN_SIMILARITY` | `faces.min_similarity` | number |
+| `KEYSTONE_FACES_MIN_MARGIN` | `faces.min_margin` | number |
+| `KEYSTONE_FACES_PROPAGATE` | `faces.propagate` | boolean |
+| `KEYSTONE_FACES_PROPAGATION_SECONDS` | `faces.propagation_seconds` | integer |
+| `KEYSTONE_FACES_PROPAGATION_MIN_SIMILARITY` | `faces.propagation_min_similarity` | number |
+| `KEYSTONE_FACES_PROPAGATION_COMPANION_MIN_SIMILARITY` | `faces.propagation_companion_min_similarity` | number |
+| `KEYSTONE_FACES_NATIVE_PROTECT` | `faces.native_protect` | boolean |
+| `KEYSTONE_ENHANCE_ENABLED` | `enhance.enabled` | boolean |
+| `KEYSTONE_ENHANCE_BACKEND` | `enhance.backend` | text |
+| `KEYSTONE_ENHANCE_MODEL_DIR` | `enhance.model_dir` | text |
+| `KEYSTONE_ENHANCE_AUTO_DOWNLOAD` | `enhance.auto_download` | boolean |
+| `KEYSTONE_ENHANCE_PRELOAD` | `enhance.preload` | boolean |
+| `KEYSTONE_ENHANCE_THREADS` | `enhance.threads` | integer |
+| `KEYSTONE_ENHANCE_MAX_OUTPUT_SIDE` | `enhance.max_output_side` | integer |
+| `KEYSTONE_ENHANCE_JPEG_QUALITY` | `enhance.jpeg_quality` | integer |
+| `KEYSTONE_ENHANCE_IDLE_UNLOAD_SECONDS` | `enhance.idle_unload_seconds` | integer |
+| `KEYSTONE_STT_ENABLED` | `stt.enabled` | boolean |
+| `KEYSTONE_STT_BACKEND` | `stt.backend` | text |
+| `KEYSTONE_STT_MODEL` | `stt.model` | text |
+| `KEYSTONE_STT_QUANTIZATION` | `stt.quantization` | text |
+| `KEYSTONE_STT_CUDA_ENCODER` | `stt.cuda_encoder` | boolean |
+| `KEYSTONE_STT_MODEL_DIR` | `stt.model_dir` | text |
+| `KEYSTONE_STT_AUTO_DOWNLOAD` | `stt.auto_download` | boolean |
+| `KEYSTONE_STT_LANGUAGE` | `stt.language` | text |
+| `KEYSTONE_STT_THREADS` | `stt.threads` | integer |
+| `KEYSTONE_STT_BASE_URL` | `stt.base_url` | text |
+| `KEYSTONE_STT_API_KEY` | `stt.api_key` | text |
+| `KEYSTONE_STT_TIMEOUT` | `stt.timeout_seconds` | number |
+| `KEYSTONE_STT_MAX_AUDIO_SECONDS` | `stt.max_audio_seconds` | number |
+| `KEYSTONE_STT_WINDOW_SECONDS` | `stt.window_seconds` | number |
+| `KEYSTONE_LPR_ENABLED` | `lpr.enabled` | boolean |
+| `KEYSTONE_LPR_NATIVE_PROTECT` | `lpr.native_protect` | boolean |
+| `KEYSTONE_LPR_DETECTOR` | `lpr.detector` | text |
+| `KEYSTONE_LPR_OCR_MODEL` | `lpr.ocr_model` | text |
+| `KEYSTONE_LPR_MODEL_DIR` | `lpr.model_dir` | text |
+| `KEYSTONE_LPR_AUTO_DOWNLOAD` | `lpr.auto_download` | boolean |
+| `KEYSTONE_LPR_THREADS` | `lpr.threads` | integer |
+| `KEYSTONE_LPR_MIN_DET_SCORE` | `lpr.min_det_score` | number |
+| `KEYSTONE_LPR_MIN_OCR_CONFIDENCE` | `lpr.min_ocr_confidence` | number |
+| `KEYSTONE_LPR_MIN_PLATE_CHARS` | `lpr.min_plate_chars` | integer |
+| `KEYSTONE_LPR_MAX_PLATE_CHARS` | `lpr.max_plate_chars` | integer |
+| `KEYSTONE_LPR_MIN_PLATE_PX` | `lpr.min_plate_px` | integer |
+| `KEYSTONE_LPR_MAX_FRAMES` | `lpr.max_frames` | integer |
+| `KEYSTONE_LPR_STATIONARY_COOLDOWN_SECONDS` | `lpr.stationary_cooldown_seconds` | integer |
+| `KEYSTONE_LPR_PLATE_FORMATS` | `lpr.plate_formats` | comma-separated list |
+| `KEYSTONE_LPR_READER` | `lpr.reader` | text |
+| `KEYSTONE_LPR_OPENAI_BASE_URL` | `lpr.openai_base_url` | text |
+| `KEYSTONE_LPR_OPENAI_MODEL` | `lpr.openai_model` | text |
+| `KEYSTONE_LPR_OPENAI_API_KEY` | `lpr.openai_api_key` | text |
+| `KEYSTONE_LPR_OPENAI_MAX_CROPS` | `lpr.openai_max_crops` | integer |
+| `KEYSTONE_LPR_OPENAI_TIMEOUT` | `lpr.openai_timeout_seconds` | number |
+| `KEYSTONE_WEBHOOK_URL` | `notifier.webhook_url` | text |
+| `KEYSTONE_MQTT_HOST` | `notifier.mqtt_host` | text |
+| `KEYSTONE_MQTT_PORT` | `notifier.mqtt_port` | integer |
+| `KEYSTONE_MQTT_USERNAME` | `notifier.mqtt_username` | text |
+| `KEYSTONE_MQTT_PASSWORD` | `notifier.mqtt_password` | text |
+| `KEYSTONE_MQTT_TOPIC_PREFIX` | `notifier.mqtt_topic_prefix` | text |
+| `KEYSTONE_WEB_ENABLED` | `web.enabled` | boolean |
+| `KEYSTONE_WEB_BIND_HOST` | `web.bind_host` | text |
+| `KEYSTONE_WEB_PORT` | `web.port` | integer |
+| `KEYSTONE_WEB_ALLOWED_CLIENTS` | `web.allowed_clients` | comma-separated list |
+
+</Accordion>
+</Accordions>

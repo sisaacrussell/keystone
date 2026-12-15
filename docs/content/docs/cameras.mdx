@@ -1,0 +1,103 @@
+---
+title: Supported cameras
+searchTitle: Which cameras work with Keystone and UniFi Protect?
+description: What UniFi G3 to G6 cameras and third-party ONVIF cameras such as Reolink, Amcrest and Nest get from Keystone, and what a camera needs.
+icon: Camera
+---
+
+Keystone works with both UniFi and third-party cameras. UniFi cameras with smart detections (G4 and newer) get plain-English search and event descriptions, and G4/G5 cameras also get face and license plate recognition. Third-party ONVIF cameras (Reolink, Amcrest, or Nest through Scrypted) and older UniFi cameras without smart detections pair with the optional virtual AI Port to get all of that plus Protect's smart detections.
+
+<CameraFlowDiagram />
+
+<div id="at-a-glance" />
+
+## AI Key or AI Port: what works on which camera [#ai-key-or-ai-port]
+
+Keystone can appear in Protect as two devices, and they do different jobs.
+
+- **The AI Key understands events.** When a camera detects a person, vehicle or animal, Protect sends the clip to the AI Key. The AI Key adds the event to Find Anything search, writes its description and transcribes speech. On G4, G5 and Doorbell Lite cameras it also recognizes faces and license plates, which Protect calls **Legacy Camera Enhancement**. The AI Key never watches live video, so apart from faces and plates it can't add detection types, such as Package, to a camera.
+- **The AI Port detects.** It watches the live video of each camera paired with it and makes the smart detections itself: people, vehicles, animals, packages, faces, license plates, smart audio, line crossing and loitering. Cameras without smart detections of their own need it. The AI Key then handles their events too.
+
+| Camera | Smart detections come from | Find Anything, descriptions, transcripts | Faces and license plates | Packages |
+| --- | --- | --- | --- | --- |
+| [G6 and AI series](#g6) | The camera | AI Key | The camera (not on 360° models) | The camera, if Protect offers Package for it |
+| [G4, G5 and Doorbell Lite](#g4-g5) | The camera | AI Key | AI Key | The camera, if Protect offers Package for it |
+| [UniFi cameras without smart detections](#g3) (such as G3) | AI Port | AI Key, once paired | AI Port | AI Port |
+| [Third-party ONVIF cameras](#third-party-cameras) (Reolink, Amcrest, or Nest through [Scrypted](#nest)) | AI Port | AI Key, once paired | AI Port | AI Port |
+
+Transcripts also need a camera with a microphone. Cameras without one return an empty transcript.
+
+### Common questions [#common-questions]
+
+- **"Keystone's face or plate recognition doesn't work on my G6."** That's expected. G6 cameras recognize faces and plates themselves, so Protect doesn't ask the AI Key to. Turn recognition on in the camera's own settings in Protect. Keystone still reads faces and plates in G6 events, so names from your [face gallery](/docs/features/face-recognition/#face-gallery) and [`vehicles:` list](/docs/features/license-plates/#vehicles) still appear in descriptions.
+- **"Packages stays at 0."** Package detections come from the camera itself or from the AI Port. A G4, G5 or G6 camera reports packages only if Package is one of its own smart detections in Protect, and the AI Key can't add it. With event descriptions on, Keystone tags boxes and deliveries, so a Find Anything search for *package* still works on every camera.
+- **"Do I need the AI Port?"** Only for third-party cameras and UniFi cameras without smart detections. If every camera is a G4 or newer, you can leave it off.
+
+## UniFi cameras [#unifi-cameras]
+
+UniFi cameras with smart detections, G4 and newer, detect people and vehicles on the camera. Keystone's AI Key indexes those detections for Find Anything search, writes event descriptions and transcribes speech, the same as Ubiquiti's AI Key. These cameras don't need an AI Port.
+
+### G4, G5 and Doorbell Lite [#g4-g5]
+
+G4, G5 and Doorbell Lite cameras also get face and license plate recognition, through **Legacy Camera Enhancement** in each camera's settings in Protect:
+
+- **Legacy Camera Enhancement → Face Recognition** turns on face recognition with `faces.enabled: true` in Keystone. You name people in **Protect → Faces**, as you would with Ubiquiti's hardware. See [Face recognition](/docs/features/face-recognition/).
+- **Legacy Camera Enhancement → License Plate Recognition** turns on plate reading with `lpr.enabled: true` in Keystone. Plates appear under **Known Vehicles**. See [License plates](/docs/features/license-plates/).
+
+### G6 and AI series [#g6]
+
+G6 and AI series cameras recognize faces and license plates themselves, except 360° models, so Protect doesn't ask Keystone's AI Key to. Turn recognition on in each camera's own settings in Protect. [Common questions](#common-questions) explains what Keystone still adds.
+
+G6 cameras keep their own face groups. Keystone's face clusters start separate from G6 cameras' built-in clusters in Protect, so merge the same person's groups once in **Protect → Faces**. Later sightings then follow automatically.
+
+### Older UniFi cameras such as the G3 series [#g3]
+
+Older UniFi cameras without smart detections can't detect anything themselves. Pair them with Keystone's virtual AI Port, like a third-party camera, to get Protect's smart detections and everything the AI Key adds. Keystone pulls paired UniFi cameras from Protect's RTSP restream on TCP `7447`, or from the RTSPS restream on TCP `7441` with `aiport.restream_tls: true`. See [Ports](/docs/networking/ports-and-vlans/#ports).
+
+<div id="third-party-and-older-unifi-cameras" />
+
+## Third-party cameras and the virtual AI Port [#third-party-cameras]
+
+Cameras that can't detect anything themselves pair with Keystone's virtual AI Port: third-party ONVIF cameras you've added to Protect and older UniFi cameras without smart detections. The AI Port is off by default. Turn it on with `aiport.enabled: true` in `config.yaml` (or the **AI Port** switch on Home Assistant and Unraid), restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi Devices**, pair cameras with it, and enable the smart detections you want on each camera. [Third-party cameras](/docs/features/third-party-cameras/) covers the setup in full.
+
+Paired cameras get Protect's own smart detections, with alerts, timeline events and search:
+
+- people, vehicles, animals and packages
+- faces and license plates
+- custom zones, line crossing and loitering, in zones you draw in Protect
+- all 9 Protect Smart Audio alarms on cameras with a microphone: speech, barking, baby crying, smoke/CO alarms, sirens, burglar/car alarms, car horns, and glass break
+- event descriptions and speech transcripts, like your UniFi cameras
+
+Keystone runs the detections with YOLOX on the CPU, and only while there's motion. Seven 1080p cameras use about 6% of an Intel Core Ultra 5. Package detection and the Smart Audio alarms load automatically only when you enable them in Protect.
+
+<div id="what-a-camera-needs" />
+
+## What a camera needs [#requirements]
+
+### ONVIF [#onvif]
+
+Protect only adds third-party cameras that speak ONVIF. Reolink and Amcrest cameras are known to work. For cameras that don't speak ONVIF, see [Nest and other cloud cameras](#nest).
+
+### H.264 video [#h264]
+
+Set the camera's main stream and sub-stream to **H.264 (AVC)** if the camera supports it. Keystone copies native H.264 directly to Protect for live view and recordings, with no transcoding delay. For H.265 (HEVC) streams, Keystone can [re-encode the video to H.264 using VA-API](/docs/hardware/intel/#va-api-transcoding) on a GPU that supports it. Transcoding many 2K or 4K streams can saturate a single Intel Quick Sync engine.
+
+If the H.265 main relay fails or transcoding is unavailable, High live view and recordings stop. Without an H.264 sub-stream, Protect's live view then only refreshes static snapshots. Detections can still work through direct RTSP analysis.
+
+### A main stream no larger than 3840 × 2160 [#resolution-limit]
+
+Protect pairs a camera with an AI Port only if its main stream is at most 3840 pixels wide and 2160 pixels tall. It checks each side separately, so it refuses a 4096 × 1840 panoramic camera even though that camera has fewer pixels than 4K. Protect sets this limit for every AI Port, including Ubiquiti's own, and Keystone can't change it. Lower the camera's main-stream resolution to pair it.
+
+## How many cameras [#how-many-cameras]
+
+One Keystone AI Port pairs up to **10 HD (1080p)** cameras, against three on Ubiquiti's AI Port. Keystone uses Protect's higher-capacity `UP AI PORT X` profile (`0xa5f5`, 3.0 capacity points against 1.0 on a standard `UP-AI-Port`), and Protect limits pairing by stream resolution. For one Keystone AI Port, plan for up to 10 cameras at 1080p, about 3 at 2K, or about 2 at 4K.
+
+For more cameras, run extra AI-Port-only copies of Keystone, each on its own LAN IP. Each uses about 0.5 GB of RAM, and your main Keystone AI Key still handles Find Anything search and event descriptions for every camera on the console. [Multiple AI Ports](/docs/features/third-party-cameras/#multiple-ai-ports) explains how.
+
+<div id="nest-and-other-cloud-cameras" />
+
+## Nest and other cloud cameras [#nest]
+
+Protect only adds third-party cameras that speak ONVIF, and cloud cameras don't. Use [Scrypted](https://scrypted.app), with its Google Device Access and ONVIF plugins, to expose each Nest camera to Protect as an ONVIF camera. Then pair it with Keystone's AI Port like any other third-party camera. UniFi and ONVIF cameras don't need Scrypted.
+
+[Nest cameras](/docs/features/third-party-cameras/#nest) and [Camera motion events](/docs/features/third-party-cameras/#camera-motion-events) cover how Scrypted's ONVIF Rebroadcast reports motion to Keystone.

@@ -1,0 +1,17 @@
+{
+  "title": "Keystone",
+  "pages": [
+    "index",
+    "cameras",
+    "troubleshooting",
+    "---Install---",
+    "...install",
+    "after-adoption",
+    "---Features---",
+    "...features",
+    "---Hardware, networking & reference---",
+    "hardware",
+    "networking",
+    "reference"
+  ]
+}

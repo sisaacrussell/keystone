@@ -1,0 +1,140 @@
+---
+title: License plate recognition
+description: Read license plates locally on G4, G5 and AI Port cameras, file them under Protect's Known Vehicles, fix look-alike characters, and optionally use an OpenAI reader.
+icon: Car
+---
+
+Keystone reads license plates locally on G4, G5 and paired third-party cameras and files them under Protect's **Known Vehicles**. Optionally, map plates in `config.yaml` so captions say *"Alice's sedan pulls into the driveway."* License plate recognition is off by default.
+
+## Turn it on [#turn-on]
+
+<Steps>
+<Step>
+
+### Enable it in Keystone
+
+```yaml title="config.yaml"
+lpr:
+  enabled: true
+
+# Optional: name known vehicles in event descriptions
+# vehicles:
+#   ABC1234: "Alice's white sedan"
+```
+
+In the Home Assistant app, use the **License Plate Recognition** [feature switch](/docs/install/home-assistant/#feature-switches) (on by default) instead. Restart Keystone.
+
+</Step>
+<Step>
+
+### Enable it in Protect
+
+- On G4/G5 cameras, enable **Legacy Camera Enhancement → License Plate Recognition**.
+- On cameras paired to the [AI Port](/docs/features/third-party-cameras/), enable **License Plate** smart detection.
+
+</Step>
+</Steps>
+
+Plates appear under **Known Vehicles** in Protect. On the AI Key, plate text and **Known Vehicles** grouping attach to a vehicle detection Protect already has for that tracker. Without one, for example a parked car in a person event, Protect shows a license-plate crop with its confidence only.
+
+## Name vehicles in descriptions [#vehicles]
+
+Protect forwards raw plate strings without the console's vehicle names. To use a name in [event descriptions](/docs/features/event-descriptions/), map the normalized uppercase plate to a friendly description under the top-level [`vehicles:`](/docs/reference/configuration/core/#vehicles) key. Mapped plates then appear naturally in captions.
+
+```yaml title="config.yaml"
+vehicles:
+  ABC1234: "Alice's white sedan"
+```
+
+## "Off in Protect" on the dashboard [#off-in-protect]
+
+If the dashboard's **License plates** card shows **Off in Protect**, Protect has turned off License Plate Recognition for the AI Key and plates won't appear in Protect. Keystone also logs a warning when Protect reports that License Plate Recognition is off.
+
+- On G4/G5 cameras, check **Legacy Camera Enhancement → License Plate Recognition**.
+- On Protect 7.4, **On Detect Only** may be insufficient. Turn on **All Motion** for at least one camera.
+
+## Parked cars and repeat reads [#stationary-cooldown]
+
+On the AI Key, exact and near-identical reads at the same position on the same camera count as the same plate. Repeat reads are excluded from Protect uploads and caption identities and refresh the one-hour cooldown. A plate is reported again when it moves or the cooldown expires.
+
+Set `lpr.stationary_cooldown_seconds` or `KEYSTONE_LPR_STATIONARY_COOLDOWN_SECONDS` to change the duration in seconds (default `3600`). Set it to `0` to disable suppression.
+
+## Plate formats and look-alike characters [#plate-formats]
+
+Plate reads are checked against the plate formats in `lpr.plate_formats` or `KEYSTONE_LPR_PLATE_FORMATS`. The default is `us`; `de` is also available, for example `[us, de]`.
+
+```yaml title="config.yaml"
+lpr:
+  plate_formats: [us, de]
+```
+
+- When a read doesn't fit, one look-alike character such as `0`/`O`, `1`/`I` or `8`/`B` is swapped if other reads or the OCR's alternatives support it.
+- A format applies only to plates the OCR assigns to its country. With no clear country, every listed format applies, but a fix then needs support from other reads or the OCR's alternatives.
+- The German format is complete, so a read that no German plate can have is also fixed without that support when the OCR is confident the plate is German.
+- Reads that are legal plates stay as read. For example, `BA0345` to `BA0789` are valid short-term or red plates (`03` to `07`), so an O misread as 0 there is not corrected.
+
+## Optional: read plates with an OpenAI model [#openai-plate-reader]
+
+Local OCR is the default and still runs with the OpenAI reader. The OpenAI reader is for the AI Key only: AI Port cameras keep using local OCR.
+
+```yaml title="config.yaml"
+lpr:
+  enabled: true
+  reader: openai
+  openai_model: "your-vision-model"
+  openai_api_key: ""  # Or set KEYSTONE_LPR_OPENAI_API_KEY
+```
+
+The model and key are separate from `vision.*`. Set `lpr.openai_base_url` (default `https://api.openai.com/v1`) to use another OpenAI-compatible server.
+
+What Keystone sends:
+
+- A plate needs a local read that meets `lpr.min_ocr_confidence` (default `0.65`).
+- Keystone sends only the locally detected plate crops, up to 320 px on the longest side, with at most `openai_max_crops` (default `3`) crops per plate per eligible AI Key event.
+- Crops under 140 × 36 px are sent upscaled three times and sharpened, as local OCR reads them, because models misread small plates more often.
+- With native Protect reporting enabled, only events that can carry plate results qualify. In captions-only mode (`lpr.native_protect: false`) the reader can still supply vehicle identities.
+- Full frames, and parked plates suppressed by the [cooldown](#stationary-cooldown), stay local.
+
+Each crop is a separate request (time limit `lpr.openai_timeout_seconds`, default `20`) and may incur charges on a hosted API. Keystone skips unreadable or conflicting reads. If every request for a plate fails, Keystone keeps the local read.
+
+<Callout type="warn">
+
+Models can still misread a blurred or partly hidden plate the same way in every crop, so check new **Known Vehicles** entries before you rely on them.
+
+</Callout>
+
+## Settings [#settings]
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `enabled` | `false` | Turns plate recognition on. |
+| `native_protect` | `true` | `false` only uses plates for captions and identities, and never sends them to Protect. |
+| `detector` | `yolox_tiny` | `yolox_tiny` (open-lpr, 20 MB) or `yolox_s` (US plates, 36 MB, more accurate). |
+| `ocr_model` | `cct_s_v2` | `cct_s_v2` (5 MB) or `cct_xs_v2` (3 MB, faster). |
+| `model_dir` | `<state_dir>/models/lpr` | Where the models live. |
+| `auto_download` | `true` | Downloads the models on first use. |
+| `threads` | `2` | CPU threads. |
+| `min_det_score` | `0.45` | Plate detector score. |
+| `min_ocr_confidence` | `0.65` | Geometric-mean character confidence of the best read. |
+| `min_plate_chars` / `max_plate_chars` | `3` / `10` | Allowed plate length. |
+| `min_plate_px` | `24` | Ignores plates whose short side is smaller, in source pixels. |
+| `max_frames` | `6` | Vehicle frames scanned per AI Key event. |
+| `stationary_cooldown_seconds` | `3600` | Suppresses same-position repeats per AI Key camera, near-identical reads included (`0` disables). |
+| `plate_formats` | `[us]` | Formats used to fix look-alike characters: `us`, `de`. |
+| `reader` | `local` | `local` or `openai` (AI Key only; local OCR still runs). |
+| `openai_base_url` | `https://api.openai.com/v1` | OpenAI-compatible server for the OpenAI reader. |
+| `openai_model` | `""` | Vision model, required when the OpenAI reader is enabled. |
+| `openai_api_key` | `""` | Or set `KEYSTONE_LPR_OPENAI_API_KEY`. |
+| `openai_max_crops` | `3` | Crops per plate per eligible AI Key event. |
+| `openai_timeout_seconds` | `20.0` | Timeout per request. |
+
+See [`lpr`](/docs/reference/configuration/models-and-hardware/#lpr) in the configuration reference.
+
+## Models [#models]
+
+The AI Key and AI Port share one model set of about 25 MB, downloaded once, pinned and SHA-256 verified on download and load:
+
+- an Apache-2.0 YOLOX plate detector, either [faisalthaheem/open-lpr-models](https://huggingface.co/faisalthaheem/open-lpr-models) `plate_yolox_tiny_640.onnx` (default) or [autolane/yolox-s-alpr](https://huggingface.co/autolane/yolox-s-alpr) `yolox_plates_s.onnx`,
+- MIT-licensed [fast-plate-ocr](https://github.com/ankandrew/fast-plate-ocr) `cct_*_v2_global` OCR.
+
+The YOLOv9 plate detectors from open-image-models are deliberately not used, because they derive from GPL-3.0 YOLOv9 code. [Development and acknowledgments](/docs/reference/development/) lists every model and its license.

@@ -23,6 +23,15 @@ Upstream code attribution & third-party model acknowledgments:
   exported from OpenAI CLIP (MIT License) via Xenova/clip-vit-large-patch14
   (https://huggingface.co/Xenova/clip-vit-large-patch14), pinned to an
   immutable commit and verified by SHA-256 on download.
+- The optional LAION-2B profile uses the MIT-licensed OpenCLIP checkpoint
+  laion/CLIP-ViT-L-14-laion2B-s32B-b82K
+  (https://huggingface.co/laion/CLIP-ViT-L-14-laion2B-s32B-b82K) via the
+  immich-app/ViT-L-14__laion2b-s32b-b82k ONNX export
+  (https://huggingface.co/immich-app/ViT-L-14__laion2b-s32b-b82k), pinned to
+  commit e5110eda8c77f29d31f35237287eb7fe0b4508a0. SHA-256 digests:
+    textual/tokenizer.json  6d9109cc838977f3ca94a379eec36aecc7c807e1785cd729660ca2fc0171fb35
+    textual/model.onnx      6e2f5898775541b21035d50926d98adefbf289d1416c2076bced0eae0d08c386
+    visual/model.onnx       8c9582839bf76c0dbfc1b3a06aabb75cc88a00b50a6ce2d964c5f98d9e4b6ad4
 - Optional on-device ONVIF object detection uses official Apache-2.0 YOLOX
   ONNX models from Megvii-BaseDetection/YOLOX
   (https://github.com/Megvii-BaseDetection/YOLOX), verified by SHA-256 on

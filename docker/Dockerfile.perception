@@ -1,0 +1,35 @@
+# Stateless keystone-perception HTTP server (POST /v1/analyze, GET /healthz) on port 8799.
+#
+#   docker build -f docker/Dockerfile.perception -t keystone-perception .
+#   docker build -f docker/Dockerfile.perception --build-arg WITH_ONNX=1 -t keystone-perception:onnx .
+#
+# WITH_ONNX=0 (default) installs only packages/keystone-perception: no ONNX Runtime and no model
+# weights. Detection then uses motion_diff or workers_ai_detr.
+# WITH_ONNX=1 installs Keystone's distribution instead. It bundles the same package with ONNX
+# Runtime (the package's [onnx] extra) and Keystone's SHA-256-pinned YOLOX and CLIP loaders, which
+# enable the yolox detector and clip embedder when PERCEPTION_MODEL_DIR names a writable volume.
+ARG PYTHON_IMAGE=python:3.12-slim-trixie
+
+FROM ${PYTHON_IMAGE} AS build
+ARG WITH_ONNX=0
+WORKDIR /src
+COPY packages/keystone-perception/ ./packages/keystone-perception/
+COPY pyproject.toml LICENSE NOTICE README.md ./
+COPY src/ ./src/
+RUN python -m venv /opt/venv \
+    && if [ "$WITH_ONNX" = "1" ]; then target=.; else target=./packages/keystone-perception; fi \
+    && /opt/venv/bin/pip install --no-cache-dir "$target"
+
+FROM ${PYTHON_IMAGE}
+RUN groupadd --system --gid 10001 perception \
+    && useradd --system --uid 10001 --gid perception --home-dir /nonexistent --no-create-home \
+        --shell /usr/sbin/nologin perception
+COPY --from=build /opt/venv /opt/venv
+COPY packages/keystone-perception/LICENSE packages/keystone-perception/NOTICE /usr/share/licenses/keystone-perception/
+ENV PATH=/opt/venv/bin:$PATH \
+    PYTHONUNBUFFERED=1
+USER 10001:10001
+EXPOSE 8799
+HEALTHCHECK --interval=30s --timeout=5s \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8799/healthz', timeout=3)"]
+CMD ["python", "-m", "keystone_perception.server", "--host", "0.0.0.0", "--port", "8799"]

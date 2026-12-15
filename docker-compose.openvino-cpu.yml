@@ -1,0 +1,7 @@
+# The -intel image without the /dev/dri passthrough of docker-compose.intel.yml, for the built-in
+# OpenVINO caption model (vision.provider: openvino) on a host with no GPU; it runs on the CPU.
+# docker compose -f docker-compose.yml -f docker-compose.openvino-cpu.yml up -d
+services:
+  keystone:
+    # Set KEYSTONE_IMAGE_TAG=edge in .env to pull :edge-intel before the next versioned release is tagged.
+    image: ghcr.io/seearms/keystone:${KEYSTONE_IMAGE_TAG:-latest}-intel

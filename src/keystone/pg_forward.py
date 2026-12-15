@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 
 from .auth import normalize_ip
-from .peer_networks import normalize_trusted_peers, parse_peer_network
+from .peer_networks import parse_peer_network, resolve_trusted_peers
 
 LOG = logging.getLogger(__name__)
 _CONNECT_TIMEOUT = 5.0
@@ -35,7 +35,12 @@ class ForwardConfig:
     allowed_networks: tuple[IPv4Network | IPv6Network, ...]
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str]) -> ForwardConfig:
+    def from_env(
+        cls,
+        env: Mapping[str, str],
+        *,
+        config_path: str | os.PathLike[str] | None = None,
+    ) -> ForwardConfig:
         host = env.get("KEYSTONE_POSTGRES_HOST", "").strip()
         if not host:
             raise ValueError("KEYSTONE_POSTGRES_HOST: required")
@@ -61,11 +66,7 @@ class ForwardConfig:
         except ValueError as exc:
             raise ValueError(f"{var}: {exc}") from exc
 
-        var = "KEYSTONE_CONTROLLER_TRUSTED_PEERS"
-        try:
-            trusted = normalize_trusted_peers(env.get(var, ""))
-        except ValueError as exc:
-            raise ValueError(f"{var}: {exc}") from exc
+        trusted = resolve_trusted_peers(env, config_path)
         return cls(host, port, listen_port, (network, *(ip_network(peer) for peer in trusted)))
 
     @property
@@ -216,7 +217,7 @@ async def _run(config: ForwardConfig) -> None:
 
 if __name__ == "__main__":
     try:
-        config = ForwardConfig.from_env(os.environ)
+        config = ForwardConfig.from_env(os.environ, config_path=os.environ.get("KEYSTONE_CONFIG") or None)
     except ValueError as exc:
         sys.exit(f"ERROR: {exc}")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")

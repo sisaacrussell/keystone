@@ -1,0 +1,141 @@
+---
+title: French search
+description: Search UniFi Protect with Find Anything in French, offline, including Québec vocabulary. Setup, example queries, time expressions and troubleshooting.
+---
+
+English is the default. To enable offline French [Find Anything](/docs/features/find-anything/) search, add this to `config.yaml` and restart Keystone.
+
+```yaml title="config.yaml"
+search:
+  language: fr
+  translation:
+    enabled: true
+    backend: dictionary
+```
+
+Keystone parses time expressions in the controller's timezone and translates the visual terms before they reach CLIP. The existing CLIP model, Protect RAM tags, and search response are reused. Existing events are searchable with their current embeddings.
+
+## Example queries [#examples]
+
+| Example | What Keystone searches for |
+| --- | --- |
+| `camion rouge`, `voiture blanche`, `char bleu foncé` | Red truck, white car, dark blue car |
+| `personne avec un manteau bleu`, `femme qui porte une tuque noire` | Person wearing a blue coat, woman wearing a black beanie |
+| `livreur avec un colis`, `facteur devant la porte d'entrée` | Delivery person with a package, postman in front of the front door |
+| `chat noir hier` | Black cat, during yesterday in the controller's timezone |
+| `Tesla blanche la semaine dernière` | White Tesla, Monday through Sunday of the previous calendar week |
+| `chien cette nuit` | Dog, during the most recent overnight period (18:00–06:00), up to the current time: at 17:00 that is 18:00 yesterday to 06:00 today, and at 21:00 it is 18:00 to 21:00 that same evening |
+| `cycliste dans les deux dernières heures` | Cyclist, during the previous two elapsed hours |
+| `voiture rouge hier entre 14 h et 16 h` | Red car, yesterday between 14:00 and 16:00 |
+| `fourgon le 03-12-2026`, `fourgon hier à 15 h 30` | Van on 3 December 2026 or within five minutes of 15:30 yesterday |
+| `chien hier soir à 8 h`, `chien ce soir entre 7 h et 9 h` | Dog within five minutes of 20:00 yesterday, or between 19:00 and 21:00 today |
+| `chien du 2 au 5 mars`, `chien depuis hier` | Dog from 2 March through 5 March, or from the start of yesterday until now |
+
+## Vocabulary [#vocabulary]
+
+French puts most adjectives after the noun. The dictionary moves colours, shades and `garé`/`stationné` in front of a known noun, so `voiture rouge et blanche` becomes `red and white car` and `moto garée` becomes `parked motorcycle`. Gender and plural forms are listed explicitly (`blanc`, `blanche`, `blancs`, `blanches`), and every word is also accepted without accents (`vehicule`, `velo`, `entree`). Elided articles such as `l'auto` and `d'entrée` are split before translation.
+
+The vocabulary covers standard French and common Québec usage: `char`, `auto`, `pick-up`, `camionnette` (pickup truck), `fourgonnette` (minivan), `VUS` (SUV), `autobus`, `tuque`, `coton ouaté` (hoodie), `chandail`, `casquette`, `galerie` (porch), `entrée` (driveway), `mouffette`, `chevreuil`, `orignal`, `marmotte`, `souffleuse`, `charrue` and `déneigeuse` (snowplow), `roulotte` (camper), `VTT` or `quatre-roues` (ATV) and `motoneige`. Common compounds are translated as one phrase: `voiture de police` (police car), `camion de pompiers`, `autobus scolaire`, `camion de vidanges`, `dépanneuse` (tow truck), `boîte aux lettres` and `bac de recyclage`.
+
+Person attributes include hair (`femme aux cheveux longs et blonds` becomes `woman with long blond hair`), `chauve`, `barbu`, `barbe`, `moustache`, and worn items such as `lunettes (de soleil)`, `casque`, `capuche`, `masque`, `gants`, `bottes`, `short`, `jupe`, `robe` and `jeans` (`femme aux lunettes` becomes `woman wearing glasses`).
+
+## Time expressions [#time-expressions]
+
+Other supported time expressions include `aujourd'hui`, `avant-hier`, `ce matin`, `cet après-midi`, `ce soir`, `hier soir`, `la nuit dernière`, `cette semaine`, `la semaine passée`, `la fin de semaine dernière`, `le week-end dernier`, `il y a 3 jours`, `il y a une demi-heure`, `il y a 2h`, `depuis 2 heures`, `au cours des 24 dernières heures`, `lundi dernier`, `mardi passé`, `ce jeudi`, `du lundi au mercredi`, `le 1er mars 2026`, `en novembre` and `au mois d'août`.
+
+Clock times use French notation (`15 h 30`, `15h30`, `15:30`, `midi`, `minuit`) after `à`, `vers`, `avant`, `après`, `depuis`, `dès` and `jusqu'à`, or as ranges with `entre … et …` and `de … à …`. A compact time such as `15h30` needs no preposition. `8 h du soir` is 20:00. Dates are day first and accept `-` or `/` as separators; ISO dates (`2026-12-03`) also work. For `cette nuit`, Keystone uses the most recent overnight period (18:00–06:00) and caps it at the current time, so in the evening it starts at 18:00 the same day.
+
+### Parts of the day [#dayparts]
+
+A named part of the day sets the half of the day of a clock in the same query. `hier soir à 8 h` is 20:00 yesterday, `cet après-midi à 3 h` is 15:00 and `cette nuit entre 11 h et 2 h` is 23:00 to 02:00. An hour above 12, a leading zero (`08 h`, `08:00`), `midi` and `minuit` are explicit: `hier soir à 20 h` is accepted, and a clock that contradicts its part of the day, such as `ce matin à 20 h` or `hier soir à 08 h`, returns a query error instead of a wrong window. A clock qualifier must fit the named part of the day too: `cette nuit à 3 h du matin` is accepted, `cet après-midi à 3 h du soir` is rejected. Two named parts of the day with one clock are also rejected, even the same part twice (`hier soir et ce soir à 8 h`).
+
+### Ranges and open windows [#ranges]
+
+A range needs a clock marker on at least one side (`h`, `heures`, `:`, `midi`, `minuit` or a qualifier such as `du soir`), so `entre 14 et 16 heures` is a time range while `entre deux et huit personnes` stays a description.
+
+With a month the range is a date range: `du 2 au 5 mars`, `de 2 à 5 octobre`, `entre le 2 et le 5 mars 2026` and `du 28 novembre au 1er décembre` include both days. A range whose months run backwards crosses New Year: `du 28 décembre au 3 janvier 2026` and `du 28 décembre 2025 au 3 janvier 2026` both run from 28 December 2025 through 3 January 2026. A day that does not exist, as in `du 31 novembre au 2 décembre`, is not searched.
+
+`depuis`, `dès`, `à partir de`, `après`, `avant` and `jusqu'à` before `hier`, `avant-hier`, `aujourd'hui`, a month date or a numeric date make an open window:
+
+- `depuis hier`, `à partir d'hier`, `depuis le 1er novembre` and `depuis le 02/12/2026` run from the start of that day until now.
+- `après le 15 novembre` starts the next day.
+- `avant le 2 décembre`, `avant le 03-12-2026`, `jusqu'à 2 décembre` and `jusqu'au 15 novembre` end at the start of that day.
+
+Before a part of the day, `depuis` reads as English `since yesterday evening` does: `depuis hier soir` is yesterday evening.
+
+### Elapsed time and daylight saving [#daylight-saving]
+
+Rolling durations and the tolerance around an exact time use elapsed time. Calendar days and overnight periods use the controller's local clock. Daylight-saving transitions are handled as described in [Dutch search](/docs/features/languages/dutch/): at a transition, clock ranges use the first occurrence for a repeated start and the last occurrence for a repeated end, an exact or approximate point uses the first occurrence, and a skipped clock time resolves to the first valid instant after the gap. If a clock constraint has no elapsed time or would require two separate overnight intervals, Keystone returns a search error.
+
+## Translation and language selection [#translation]
+
+- `dictionary` covers common camera objects, colours, clothing, actions, and inflections. It leaves unsupported words in the query and runs locally without additional models.
+  - Keystone preserves recognized multiword names such as `Place des Arts`, `Rue de la Montagne` or `Place d'Youville`, and identifiers such as `AB-123-CD`.
+  - A capitalized description is still translated: `Voiture de Police` becomes `police car`, `Camion de FedEx` becomes `truck of FedEx`, and `Voiture de Jean Tremblay` becomes `car of Jean Tremblay` with the name kept. So is a description with modifiers before a name: `Vélo Bleu de Jean Tremblay` becomes `blue bicycle of Jean Tremblay`.
+  - A name that starts with a place word, such as `Maison de Jean Tremblay` or `Petite Maison de Jean Tremblay`, is kept whole, and `Jean` is read as a first name (`Jean de la Fontaine`).
+  - A capitalized elision before a French word is translated (`L'Auto Rouge` becomes `the red car`), while `L'Oréal` and `d'Angelo` are kept.
+  - Known vehicle brands and their short names can still be paired with colours in either order, as in `Tesla blanche` or `Chevy rouge`.
+  - For unknown names that resemble descriptions or time expressions, use quotes (`"…"`, `'…'` or `«…»`) to preserve the entire phrase.
+- `none` or `translation.enabled: false` keeps the original visual text while still parsing French times when French is selected.
+- `ollama` works as described for [Dutch](/docs/features/languages/dutch/), with French named as the source language. It uses an installed text-generation model that can translate French into English and produce structured JSON through Ollama's native chat API, and sends the visual text only. If Ollama also provides event descriptions, blank Ollama fields reuse `vision.base_url` and `vision.model`. With another vision provider, set the translation model explicitly; a blank endpoint then uses `http://127.0.0.1:11434`.
+
+### Automatic language detection [#auto]
+
+`language: auto` looks for the vocabulary and time expressions of each language, including in mixed queries such as `red car hier soir`. The language that reads more of the query wins, so `voiture rouge 03-12-2026` is French although Dutch and German read the date too, and `auto gisteren in le mans` stays Dutch. On a tie, Dutch and German are checked before French.
+
+In `auto`, forms that French shares with another language are not evidence on their own. This covers:
+
+- words such as `auto`, `chat`, `bus`, `taxi`, `orange`, `rose`, `des`, `grosse` or `velo`;
+- words Dutch or German also use, such as `pantalon`, `trottoir`, `perron`, `galerie`, `barriere`, `autobus`, `allee`, `gazon`, `sonne` or `pas`;
+- phrases English borrowed (`cul de sac`, `film noir`, `à la carte`, `mardi gras`, unaccented `soiree` and `matinee`);
+- a lone `hier` ("here" in Dutch and German);
+- a day-first numeric date without a French word (`03-12-2026`, `2-3`);
+- a compact clock such as `2h` or `15h30`;
+- a day with `sept`, `oct`, `nov`, `dec` or `mai` (German `Mai`);
+- and an article (`le`, `les`, `un`, `une`, `du`, `de la`, `l'`, `d'`) that is not followed by a French word.
+
+So `le chat`, `velo rouge`, `chat noir hier`, `chien 15h30` and `voiture le 2 oct` are French; `le mans`, `chat hier`, `red car 2h ago` and `delivery 2 oct` use `auto_default_language` (English by default), `des autos` and `Auto hier 15 Mai` are German, and `kat hier 2-3-2026` and `man in de pantalon gisteren` are Dutch. `chien 03-12-2026` and `le 03-12-2026` are French.
+
+Two more tiers keep Dutch and English queries out of French:
+
+- The prepositions `dans`, `vers`, `à`, `sur` and `entre` count only before a French determiner or word (`chien dans la cour`, `homme sur le toit`, but not `meisjes dans in de tuin`, `vers brood` or `kid on the sur ron`).
+- Colours and words English borrows in names and set phrases (`petit`, `gros`, `femme`, `homme`, `enfant`, `garçon`, `monsieur`, `maison`, `sac`, `ou`) count only when every other word is French vocabulary, a French time, a number, a name or an accented word: `sac rouge`, `homme en noir` and `sac oublié` are French, while `pinot noir bottle`, `femme fatale poster` and `mont blanc pen` reach the image model unchanged.
+
+For consistently French searches, use `language: fr`.
+
+### Negation [#negation]
+
+Keystone checks for common negation words such as `sans`, `pas`, `aucun`, `rien`, `jamais` and `n'` in the source and translation. The dictionary keeps negation in the translated text (`homme qui ne porte pas de manteau` becomes `man without coat` and `personne qui ne marche plus` becomes `person no longer walking`). Negation scope and exclusion of objects remain limitations of CLIP search.
+
+The restrictive `ne ... que` is not negation: `il n'y a que des voitures` becomes `only cars`, `ne portant qu'un manteau rouge` becomes `wearing only a red coat`, and a compound verb is accepted (`la personne n'a transporté qu'un sac` becomes `the person carrying only a bag`).
+
+## Settings [#settings]
+
+The settings and environment variables are the same as for [Dutch search](/docs/features/languages/dutch/); use `fr` as the language code. The [languages overview](/docs/features/languages/) lists them all with their defaults.
+
+## Troubleshooting French search [#troubleshooting]
+
+- For French terms that stay untranslated, check that translation is enabled and that `language: fr` selects the expected parser. Try a simple query such as `camion rouge` first. The dictionary covers common camera vocabulary and can leave unfamiliar words or constructions in French.
+- `depuis` followed by a number and a full unit is a duration (`depuis 2 heures` is the last two hours). With `h` or minutes it is a clock time (`depuis 14 h`, `depuis 14 h 30`).
+- `le mois dernier` runs from the same day and time one calendar month earlier until now, as English `last month` does. It is neither the previous calendar month nor a fixed 30 days: on 31 March at noon it starts on 28 February at noon.
+- A query error that mentions a daypart means the clock and the named part of the day disagree, as in `ce matin à 20 h` or `hier soir à minuit`. Remove one of the two, or write the clock so that it fits (`hier soir à 20 h`). Midnight closes an evening only as the end of a range (`ce soir entre 10 h et minuit`).
+- A day-part qualifier sets the clock half:
+  - `7 h du soir` is 19:00, `3 h de l'après-midi` is 15:00, `du matin` keeps the hour as written, and `de la nuit` keeps 1 h to 5 h and moves 6 h to 11 h to the evening (`11 h de la nuit` is 23:00).
+  - A single qualifier after a range applies to both bounds when the hours are in order (`entre 7 h et 9 h du soir` is 19:00 to 21:00); when the start hour is later than an end `du matin` or `de la nuit`, the range starts the evening before (`entre 11 h et 2 h de la nuit` is 23:00 to 02:00).
+  - A start with a leading zero or above 12 (`entre 07:00 et 9 h du soir`) is read as written.
+  - A single qualifier on the start puts the end at its next occurrence (`de 7 h du soir à 9 h` is 19:00 to 21:00 and `de 10 h du soir à 2 h` ends at 02:00 the next day).
+  - The accent is optional.
+  - A qualifier that does not fit the hour, such as `15 h du matin`, `07:00 du soir` or `08 h de la nuit`, returns a query error.
+  - `avant minuit` ends at 23:59 the same day.
+  - An evening range that crosses midnight (`ce soir de 10 h à 2 h`) is rejected as in German; write `cette nuit entre 10 h et 2 h` instead.
+- Snow-removal words translate to `snowplow`: `chasse-neige`, `déneigeuse`, `charrue` and `gratte`, and `camion de déneigement` or `camion à neige` to `snowplow truck`.
+- English words that are also French, such as `jean`, `robe`, `short`, `parka` or `masque`, stay English after an English determiner (`a jean jacket`) and English elisions such as `d'Angelo` are kept as names. `cul de sac`, `film noir` and the make-up `rouge` after `wearing` or `with` stay English, and before a bare `de`, `affiche` is a poster rather than the command (`affiche de L'Oréal` becomes `poster of L'Oréal`). With `language: auto` such a query stays English; with `language: fr` its text is left unchanged.
+- Known gaps:
+  - A time expression in another language than the description (`voiture rouge gisteren`) is not parsed, so the time filter is lost.
+  - An open window is not built from `depuis` before a weekday (`depuis lundi`): that day is searched and `depuis` stays in the description.
+  - A Title Case street made only of known words, such as `Grande Allée`, is translated as a description, so quote it.
+  - Without a year, `le 29 février` is the last leap day, as in English.
+  - An elided `d'hier` is not read as a day outside `à partir d'hier`.
+  - A lone capitalized `Claire` is read as the colour, so quote the name.
+  - `un jean bleu` becomes `a blue jeans`.
+- If the time window looks wrong, check the Protect controller timezone and try a single explicit expression such as `hier entre 14 h et 16 h`. Keystone returns one contiguous time window per search.

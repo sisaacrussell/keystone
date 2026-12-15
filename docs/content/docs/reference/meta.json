@@ -1,0 +1,6 @@
+{
+  "title": "Reference",
+  "icon": "FileCode2",
+  "defaultOpen": false,
+  "pages": ["configuration", "cli", "architecture-and-security", "development"]
+}

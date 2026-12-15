@@ -2,6 +2,7 @@ import asyncio
 import logging
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
@@ -9,6 +10,8 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pytest
 
+from keystone.app import KeystoneRuntime
+from keystone.config import Config
 from keystone.ram_tags import (
     _CANONICAL_NORMALIZATIONS,
     _DOMAIN_SEARCH_EXPANSIONS,
@@ -16,6 +19,7 @@ from keystone.ram_tags import (
 )
 from keystone.search import SearchService, parse_time_window
 from keystone.semantic_search import SemanticTagIndex, extract_query_chunks
+from keystone.ucp4 import decode_message, make_request
 
 TZ = ZoneInfo("America/Los_Angeles")
 
@@ -362,6 +366,54 @@ async def test_cold_semantic_index_builds_without_blocking_queries(
     assert tag_batches == 1
 
 
+async def test_repeated_nl_parse_uses_ready_index_after_lexical_fallback(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="keystone.search")
+    vocab = RamTagVocabulary(tags={"car", "red car"})
+    embedder = _SyntheticSemanticEmbedder()
+    encode = embedder.embed_texts_batch
+    release_build = asyncio.Event()
+
+    async def gated_encode(texts, *, batch_size):
+        if set(texts) == vocab.tags:
+            await release_build.wait()
+        return await encode(texts, batch_size=batch_size)
+
+    monkeypatch.setattr(embedder, "embed_texts_batch", gated_encode)
+    svc = SearchService(
+        Config(),
+        SimpleNamespace(timezone=TZ.key),
+        embedder,
+        vocab,
+        client_ssl_context=None,
+        search_fingerprint=None,
+        media_fingerprint="",
+    )
+    try:
+        first_id, first = make_request("NL_PARSE", {"querySentence": "red car"})
+        first_response = decode_message(await asyncio.wait_for(svc.handle_frame(first), timeout=2))
+        assert first_response.header["id"] == first_id
+        assert first_response.header["errorCode"] == 0
+        assert not svc.semantic_index.ready
+
+        release_build.set()
+        async with asyncio.timeout(2):
+            while not svc.semantic_index.ready:
+                await asyncio.sleep(0.005)
+
+        second_id, second = make_request("NL_PARSE", {"querySentence": "red car"})
+        second_response = decode_message(await svc.handle_frame(second))
+        assert second_response.header["id"] == second_id != first_id
+        assert second_response.header["errorCode"] == 0
+        assert svc.queries_served == 2
+        logs = [message for message in caplog.messages if "NL_PARSE query=" in message]
+        assert len(logs) == 2
+        assert "semantic=False" in logs[0]
+        assert "semantic=True" in logs[1]
+    finally:
+        release_build.set()
+        await svc.stop()
+
+
 async def test_background_semantic_build_retries_after_failure(tmp_path: Path, monkeypatch, caplog):
     vocab = RamTagVocabulary(tags={"person", "dog", "jacket"})
     embedder = _SyntheticSemanticEmbedder()
@@ -457,6 +509,121 @@ async def test_close_cancels_background_semantic_build(tmp_path: Path, monkeypat
     assert not index.ready
 
 
+async def test_close_before_cold_build_starts_allows_new_build():
+    vocab = RamTagVocabulary(tags={"person", "dog", "jacket"})
+    index = SemanticTagIndex(vocab, _SyntheticSemanticEmbedder())
+    assert not (await index.analyze_query("person")).used_semantic_index
+    await index.close()
+    assert index._prepare_task is None
+
+    assert not (await index.analyze_query("person")).used_semantic_index
+    assert index._prepare_task is not None
+    await asyncio.wait_for(index._prepare_task, timeout=2)
+    assert index.ready
+
+
+async def test_search_serves_lexical_fallback_between_index_batches(tmp_path, monkeypatch):
+    config = Config()
+    config.embeddings.model_dir = str(tmp_path)
+    vocab = RamTagVocabulary(tags={"person", "dog", *(f"label_{i}" for i in range(130))})
+    embedder = _SyntheticSemanticEmbedder()
+    encode = embedder.embed_texts_batch
+    started = asyncio.Event()
+    releases = [asyncio.Event(), asyncio.Event()]
+    batch_sizes = []
+
+    async def hold_index_batch(texts, *, batch_size):
+        batch_sizes.append(len(texts))
+        if len(batch_sizes) <= len(releases):
+            started.set()
+            await releases[len(batch_sizes) - 1].wait()
+        return await encode(texts, batch_size=batch_size)
+
+    monkeypatch.setattr(embedder, "embed_texts_batch", hold_index_batch)
+    svc = SearchService(
+        config, SimpleNamespace(timezone=TZ.key), embedder, vocab,
+        client_ssl_context=None, search_fingerprint=None, media_fingerprint="",
+    )
+    second = None
+    try:
+        first = await asyncio.wait_for(svc._handle_nl_parse({"querySentence": "person"}), 2)
+        assert first["keyTags"] == vocab.match_query_tags("person")
+        await asyncio.wait_for(started.wait(), 2)
+        assert batch_sizes == [128]
+
+        second = asyncio.create_task(svc._handle_nl_parse({"querySentence": "dog"}))
+        assert not (await asyncio.wait({second}, timeout=0.05))[0]
+        releases[0].set()
+        next_reply = await asyncio.wait_for(second, 2)
+        assert next_reply["keyTags"] == vocab.match_query_tags("dog")
+        assert not svc.semantic_index.ready
+        releases[1].set()
+        assert svc.semantic_index._prepare_task is not None
+        await asyncio.wait_for(svc.semantic_index._prepare_task, 2)
+        assert batch_sizes[:2] == [128, 4]
+        assert svc.semantic_index.ready
+    finally:
+        for release in releases:
+            release.set()
+        if second is not None and not second.done():
+            second.cancel()
+            await asyncio.gather(second, return_exceptions=True)
+        await svc.stop()
+
+
+async def test_runtime_drains_semantic_index_thread_before_closing_embedder(tmp_path, monkeypatch):
+    config = Config(state_dir=tmp_path)
+    config.device.advertise_ip = "192.0.2.20"
+    embedder = _SyntheticSemanticEmbedder()
+    encode = embedder.embed_texts_batch
+    release = Event()
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    close_observations = []
+    loop = asyncio.get_running_loop()
+
+    def run_batch():
+        loop.call_soon_threadsafe(started.set)
+        release.wait(timeout=5)
+        loop.call_soon_threadsafe(finished.set)
+
+    async def threaded_encode(texts, *, batch_size):
+        await asyncio.to_thread(run_batch)
+        return await encode(texts, batch_size=batch_size)
+
+    async def close_embedder():
+        close_observations.append(finished.is_set())
+
+    monkeypatch.setattr(embedder, "embed_texts_batch", threaded_encode)
+    monkeypatch.setattr(embedder, "close", close_embedder, raising=False)
+    runtime = KeystoneRuntime(config, embedder=embedder, vision=SimpleNamespace(close=AsyncMock()))
+    svc = SearchService(
+        config, SimpleNamespace(timezone=TZ.key), embedder, RamTagVocabulary(tags={"dog"}),
+        client_ssl_context=None, search_fingerprint=None, media_fingerprint="",
+    )
+    runtime.search = svc
+    stopping = None
+    try:
+        await asyncio.wait_for(svc._handle_nl_parse({"querySentence": "dog"}), 2)
+        await asyncio.wait_for(started.wait(), 2)
+        stopping = asyncio.create_task(runtime.stop())
+        assert not (await asyncio.wait({stopping}, timeout=0.05))[0]
+        assert not close_observations
+        release.set()
+        await asyncio.wait_for(stopping, 2)
+        assert close_observations == [True]
+        assert svc.semantic_index._prepare_task is None
+        assert not svc.semantic_index.ready
+    finally:
+        release.set()
+        if stopping is None:
+            await runtime.stop()
+        else:
+            await asyncio.gather(stopping, return_exceptions=True)
+        if started.is_set():
+            await asyncio.wait_for(finished.wait(), 2)
+
+
 async def test_semantic_index_cache_and_zero_shot_retrieval(tmp_path: Path):
     # Include enough filler tags so z-score background statistics are well-conditioned.
     tags = {
@@ -528,3 +695,131 @@ async def test_semantic_index_cache_and_zero_shot_retrieval(tmp_path: Path):
     raw_only = await embedder2.embed_text("dark hoodie")
     assert pytest.approx(float(np.linalg.norm(res_hoodie.txt_embed)), abs=1e-5) == 1.0
     assert res_hoodie.txt_embed != raw_only
+
+
+def _make_reconnect_search_service(ws_factory) -> SearchService:
+    store = SimpleNamespace(mac="020000000001", adopted=True, timezone=TZ.key)
+    embed = SimpleNamespace(
+        embed_text=AsyncMock(return_value=[0.0] * 768), model_name="clip", dimensions=768
+    )
+    svc = SearchService(
+        Config(),
+        store,  # type: ignore[arg-type]
+        embed,  # type: ignore[arg-type]
+        RamTagVocabulary(tags={"car"}),
+        client_ssl_context=None,  # type: ignore[arg-type]
+        search_fingerprint="ab" * 32,
+        media_fingerprint="",
+    )
+
+    class _FakeSession:
+        closed = False
+
+        def ws_connect(self, *args, **kwargs):
+            return ws_factory()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    svc._session = _FakeSession()  # type: ignore[assignment]
+    return svc
+
+
+class _ClosingSearchWS:
+    def __init__(self, close_code: int, on_iter=None) -> None:
+        self.close_code = close_code
+        self.closed = False
+        self._on_iter = on_iter
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        self.closed = True
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._on_iter is not None:
+            self._on_iter()
+        raise StopAsyncIteration
+
+
+@pytest.mark.parametrize(
+    ("close_code", "expected_error"),
+    [
+        (1006, "ConnectionError: Search WSS closed (close_code=1006)"),
+        (1008, "ConnectionError: Search WSS closed (close_code=1008)"),
+        (4403, "ConnectionError: Search WSS closed (close_code=4403)"),
+        (1000, None),
+    ],
+)
+async def test_search_run_loop_backs_off_on_immediate_server_close(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    close_code: int,
+    expected_error: str | None,
+):
+    caplog.set_level(logging.WARNING, logger="keystone.search")
+    connects = 0
+
+    def next_ws() -> _ClosingSearchWS:
+        nonlocal connects
+        connects += 1
+        return _ClosingSearchWS(close_code)
+
+    svc = _make_reconnect_search_service(next_ws)
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        if len(sleeps) >= 6:
+            svc._stopping = True
+
+    monkeypatch.setattr("keystone.search.asyncio.sleep", fake_sleep)
+    await svc._run_loop()
+
+    assert connects == 6
+    assert sleeps == [2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+    assert svc.last_error == expected_error
+    warnings = [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
+    assert len(warnings) == 6
+    assert "retrying in 2s" in warnings[0]
+    assert "retrying in 4s" in warnings[1]
+    assert "retrying in 30s" in warnings[4]
+    if expected_error is not None:
+        assert expected_error in warnings[0]
+    else:
+        assert "closed by controller" in warnings[0]
+
+
+async def test_search_run_loop_resets_backoff_after_stable_connection(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    now = 100.0
+    durations = [0.01, 0.01, 15.0, 0.01]
+
+    def advance(duration: float) -> None:
+        nonlocal now
+        now += duration
+
+    def next_ws() -> _ClosingSearchWS:
+        duration = durations.pop(0)
+        return _ClosingSearchWS(1006, on_iter=lambda: advance(duration))
+
+    svc = _make_reconnect_search_service(next_ws)
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        if not durations:
+            svc._stopping = True
+
+    monkeypatch.setattr("keystone.search.time.monotonic", lambda: now)
+    monkeypatch.setattr("keystone.search.asyncio.sleep", fake_sleep)
+    await svc._run_loop()
+
+    # Two short drops escalate 2 -> 4; the 15s stable connection resets back to 2, then 4.
+    assert sleeps == [2.0, 4.0, 2.0, 4.0]
+

@@ -1,0 +1,137 @@
+---
+title: Vision, embeddings & search
+description: Every vision.*, embeddings.* and search.* key in config.yaml for event captions, Find Anything CLIP profiles, backfill and non-English search translation.
+---
+
+Vision caption models, Find Anything CLIP indexing and retroactive backfill, and query translation settings. See [Configuration overview](/docs/reference/configuration/) for file locations and `KEYSTONE_*` override rules.
+
+## vision [#vision]
+
+Event descriptions (captions) and on-demand AI Summaries. See [Event descriptions](/docs/features/event-descriptions/).
+
+### Provider [#vision-provider]
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `provider` | `ollama` | `KEYSTONE_VISION_PROVIDER` | `ollama`, `openai`, `openai-compatible`, `anthropic`, `openvino` or `disabled`. `disabled` skips descriptions; Find Anything search and detections still work. See [Providers](/docs/features/event-descriptions/#providers). |
+| `base_url` | `http://127.0.0.1:11434`; sample config sets `http://192.0.2.20:11434` | `KEYSTONE_VISION_BASE_URL` | Address of your vision server. For `openai` and `openai-compatible`, a bare host defaults to `/v1`; include the full API path for gateways with a prefix. Not used by `openvino`. |
+| `model` | `qwen3.5:9b` | `KEYSTONE_VISION_MODEL` | Any vision-capable model (for example `qwen3.5:9b`, `qwen3.5:4b`, `gpt-4o`), or the exact model ID an OpenAI-compatible server serves. With `openvino`: `qwen3-vl-2b` (1.8 GB), `qwen3-vl-4b` (3.1 GB, default) or `qwen3-vl-8b` (5.5 GB), or a folder exported with `optimum-cli`; the stock `qwen3.5:9b` selects `qwen3-vl-4b`. |
+| `api_key` | empty | `KEYSTONE_VISION_API_KEY` | Key for endpoints that require one. Accepts `"${VAR}"` to read another environment variable at startup. See [API keys](/docs/features/event-descriptions/#api-keys). |
+| `language` | empty | `KEYSTONE_VISION_LANGUAGE` | Caption and AI Summary language, for example `French`. Empty, `English` or `en` uses the default. Structured fields stay English. Quote YAML values such as `"no"`. |
+| `device` | empty | `KEYSTONE_VISION_DEVICE` | `openvino` only: `GPU`, `CPU` or `AUTO:GPU,CPU`. Empty uses `acceleration.openvino_device`, falling back to CPU. `acceleration.enabled: false` or `cpu_models: [vlm:qwen3-vl-4b]` keeps it on CPU. |
+| `model_dir` | `<state_dir>/models/vision` | `KEYSTONE_VISION_MODEL_DIR` | `openvino` only: where models are kept |
+| `auto_download` | `true` | `KEYSTONE_VISION_AUTO_DOWNLOAD` | `openvino` only: download the pinned model on first use. Set `false` to require files you placed in `model_dir` yourself. |
+
+`provider: openvino` needs the OpenVINO packages: the `-intel` Docker images, the Home Assistant app on amd64, or `KEYSTONE_ACCEL=intel` for native installs. It always uses one model slot and treats `frame_layout: separate` as `strip`. See [Built-in OpenVINO model](/docs/features/event-descriptions/#openvino).
+
+### Requests and budgets [#vision-requests]
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `timeout_seconds` | `75` | `KEYSTONE_VISION_TIMEOUT` | Timeout per backend request |
+| `keep_alive` | `30m` | `KEYSTONE_VISION_KEEP_ALIVE` | Ollama only: how long Ollama keeps the model loaded after a request. `10m` keeps a model resident between events; use a shorter interval to reclaim shared memory. |
+| `num_ctx` | `4096` | — | Ollama only: context window |
+| `max_tokens` | `220` | — | Output token budget for an event caption. AI Summaries use at most `100`. |
+| `reasoning_first` | `false` | — | Start with the reasoning budget on known reasoning models |
+| `reasoning_max_tokens` | `2048` | — | Retry budget when reasoning uses up `max_tokens`. `0` disables. Once the backend accepts it, later requests for that model start with it. See [Reasoning models](/docs/features/event-descriptions/#reasoning-models). |
+| `max_image_side` | `960` | — | Longest side of each frame with `frame_layout: separate`. Values below `640` also shrink the AI Summary frame. |
+| `max_frames` | `3` | `KEYSTONE_VISION_MAX_FRAMES` | Frames per event caption |
+| `frame_layout` | `separate` | `KEYSTONE_VISION_FRAME_LAYOUT` | `separate` (each frame up to `max_image_side`), `strip` (one tiled image with tiles up to 512 px wide, for models that accept only one image) or `hybrid` (a strip with tiles up to 448 px wide plus a keyframe sized to fit `max_image_side`). See [Frame layouts](/docs/features/event-descriptions/#frame-layouts). |
+| `max_concurrency` | `1` | — | Shared model slots. AI Summaries can interrupt an event caption's model request, which is then retried. |
+| `process_past_deadline` | `true` | `KEYSTONE_VISION_PROCESS_PAST_DEADLINE` | Finish late video and image event captions for local history, up to 10 minutes per job. `false` restores the 120-second limit from admission, including time spent waiting. |
+| `multimodal_content_order` | `text-first` | `KEYSTONE_VISION_MULTIMODAL_CONTENT_ORDER` | `openai` and `openai-compatible`: `text-first` or `image-first`. Frames stay in chronological order. |
+| `structured_output` | `json_object` | `KEYSTONE_VISION_STRUCTURED_OUTPUT` | `json_object`, `json_schema` (the event schema for captions and a smaller schema for one-line summaries) or `none` (omit `response_format`). An explicit `extra_body.response_format` takes precedence, and `null` omits the field. |
+| `extra_body` | `{}` | — | Extra request fields for `openai` and `openai-compatible`. Must be a mapping. |
+| `custom_prompt` | empty | — | Replaces `DEFAULT_SYSTEM_PROMPT` in [src/keystone/vlm.py](https://github.com/seeARMS/keystone/blob/main/src/keystone/vlm.py) for event captions. See below. |
+
+```yaml title="config.yaml"
+vision:
+  extra_body:                     # Optional request fields for openai and openai-compatible
+    reasoning_effort: "none"      # Disable reasoning on servers that support it
+    chat_template_kwargs: {enable_thinking: false}  # On servers that support this option
+    response_format: null         # Override structured_output and omit response_format
+```
+
+`custom_prompt` replaces the event caption prompt. Start with `DEFAULT_SYSTEM_PROMPT` and keep its JSON output instructions, from "Return ONLY compact single-line JSON" through Schema, `subjects`, `vehicle_interaction` and `attributes`. Captions and tags depend on those fields even when the backend offers structured output. On-demand AI Summaries use a separate fixed prompt. See [Custom prompt](/docs/features/event-descriptions/#custom-prompt).
+
+```yaml title="config.yaml"
+vision:
+  custom_prompt: |-
+    Analyze security camera frames. Return ONLY compact single-line JSON (no markdown).
+    Describe the visible action in one sentence. Name local carriers such as
+    Royal Mail or DPD when their markings are visible.
+    Schema: {"description":"<=22 word sentence","tags":["lowercase"],"subjects":["person"|"vehicle"|"animal"|"package"],"animals":["species"],"vehicle_interaction":"none"|"passing"|"occupant","attributes":{}}
+    subjects: classes in description ([] if empty). animals: visible species ([] if none).
+    vehicle_interaction: occupant (drives/sits in/enters/exits), passing (walks/stands near), else none.
+    attributes (vehicle_color, vehicle_make, vehicle_type, clothing, accessories, carrier): omit empty keys.
+```
+
+Gemini Developer API example:
+
+```yaml title="config.yaml"
+vision:
+  provider: openai-compatible
+  base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+  model: gemini-3.1-flash-lite
+  api_key: "${GEMINI_API_KEY}"
+```
+
+### Which events get captions [#vision-filters]
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `caption_object_types` | `[]` | `KEYSTONE_VISION_CAPTION_OBJECT_TYPES` | Caption events with at least one listed type: `person`, `vehicle`, `animal` or `package`. Empty allows all events. List or comma-separated string. |
+| `allowed_cameras` | `[]` | `KEYSTONE_VISION_ALLOWED_CAMERAS` | Limit captions and on-demand AI Summaries to these Protect camera IDs (the same IDs `cameras:` uses; a MAC address won't match). Matches ignore case, colons and hyphens. Empty allows all cameras. List or comma-separated string. |
+
+See [Object types and cameras](/docs/features/event-descriptions/#object-types-and-cameras).
+
+### Cross-camera context [#vision-cross-camera]
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `cross_camera_context_seconds` | `90` | `KEYSTONE_VISION_CROSS_CAMERA_SECONDS` | Share cross-camera sightings within this window. `0` disables. |
+| `cross_camera_min_similarity` | `0.62` | `KEYSTONE_VISION_CROSS_CAMERA_MIN_SIMILARITY` | Strong CLIP cosine similarity match across cameras. Range `0`–`1`. |
+| `cross_camera_relaxed_similarity` | `0.35` | `KEYSTONE_VISION_CROSS_CAMERA_RELAXED_SIMILARITY` | Lower same-class floor for angle and lighting shifts (for example front to rear, outdoor to indoor/IR). Range `0`–`1`. |
+| `cross_camera_max_sightings` | `3` | `KEYSTONE_VISION_CROSS_CAMERA_MAX_SIGHTINGS` | Maximum chronological other-camera sightings included in the prompt. Range `1`–`8`. |
+
+## embeddings [#embeddings]
+
+Find Anything indexing and search. See [Find Anything](/docs/features/find-anything/).
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `enabled` | `true` | `KEYSTONE_EMBEDDINGS_ENABLED` | Find Anything search |
+| `backend` | `clip` | `KEYSTONE_EMBEDDINGS_BACKEND` | `clip` (768-dim CLIP ViT-L/14 ONNX) or `ollama` (`nomic-embed-text`) |
+| `model` | `openai-vit-l-14` | `KEYSTONE_EMBEDDINGS_MODEL` | `openai-vit-l-14` or `laion-vit-l-14`. Use `laion-vit-l-14` for Built-in AI Controller compatibility; it requires `backend: clip` and `quantization: fp32`. Switching profiles changes the embedding space, so previously indexed events won't match queries from the new model, and backfill doesn't re-index them. See [Built-in AI Controller](/docs/features/find-anything/#built-in-ai-controller). |
+| `quantization` | `fp32` | `KEYSTONE_EMBEDDINGS_QUANTIZATION` | `fp32`, `int8`, `fp16`, `uint8`, `q4` or `q4f16`. LAION requires `fp32`. `int8` is the biggest RAM saver (low RAM); `fp16` is for GPUs. See [low-memory tuning](/docs/hardware/sizing/#low-memory-tuning). |
+| `auto_download` | `true` | `KEYSTONE_EMBEDDINGS_AUTO_DOWNLOAD` | Download the selected profile's ONNX weights once |
+| `model_dir` | `<state_dir>/models/clip-vit-l-14` (LAION: `clip-vit-l-14-laion2b`) | `KEYSTONE_EMBEDDINGS_MODEL_DIR` | Model folder |
+| `hf_repo` | the profile's repository | — | Hugging Face repository for the weights. A different repository gets its own default `model_dir`. |
+| `coreai_vision_model` | empty | `KEYSTONE_EMBEDDINGS_COREAI_VISION_MODEL` | Optional Core AI `image_encoder.aimodel` on macOS 27+ Apple Silicon, OpenAI `fp32` only. See [Core AI CLIP](/docs/hardware/coreai-clip/). |
+| `coreai_python` | empty | `KEYSTONE_EMBEDDINGS_COREAI_PYTHON` | Optional for Homebrew: a Python with `coreai-core` installed |
+| `lazy_text_model` | `true` | `KEYSTONE_EMBEDDINGS_LAZY_TEXT_MODEL` | Load the CLIP text encoder on the first Find Anything or reverify query. Find Anything uses lexical tag matching while an uncached semantic tag index builds in the background. |
+| `text_model_idle_unload_seconds` | `0` | `KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS` | Above `0`, frees the idle text encoder again (it reloads in under a second on the next query) |
+| `threads` | `4` | `KEYSTONE_EMBEDDINGS_THREADS` | ONNX threads |
+| `ollama_base_url` | `http://127.0.0.1:11434` | — | Ollama server for `backend: ollama` |
+| `ollama_model` | `nomic-embed-text` | — | Embedding model for `backend: ollama` |
+| `retroactive_processing` | `false` | `KEYSTONE_EMBEDDINGS_RETROACTIVE` | Protect 7.3.74+: opt-in backfill of Find Anything embeddings for events recorded before Keystone was adopted. Protect then sends unindexed events in batches of up to 50; this can take hours on large NVRs. Events Protect already considers indexed keep their existing vectors. Live events always run first. See [Backfill](/docs/features/find-anything/#backfill). |
+| `retroactive_max_queued` | `50` | `KEYSTONE_EMBEDDINGS_RETROACTIVE_MAX_QUEUED` | Holds one full Protect batch at idle (separate from `max_queue_size`). At least `1`; the backfill queue always reserves at least 50 slots. |
+| `retroactive_batch_delay_ms` | `0` | `KEYSTONE_EMBEDDINGS_RETROACTIVE_BATCH_DELAY_MS` | Pause after each backfill event, for example `200` (or `500`) on a Raspberry Pi or N100 |
+| `reverification` | `true` | — | Answer Protect's CLIP reverification jobs. Needs `backend: clip`. Protect 7.4 removed detection confidence verification, so expect these jobs only from Protect 7.3. |
+| `max_objects_per_event` | `8` | — | Maximum object crops indexed per event |
+
+## search [#search]
+
+Find Anything query language. Set `language: nl`, `de`, `fr` or `ru` and `translation.enabled: true` for offline Dutch, German, French or Russian. See [Search in other languages](/docs/features/languages/).
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `language` | `en` | `KEYSTONE_SEARCH_LANGUAGE` | `en`, `nl`, `de`, `fr`, `ru` or `auto` |
+| `auto_default_language` | `en` | `KEYSTONE_SEARCH_AUTO_DEFAULT_LANGUAGE` | `en`, `nl`, `de`, `fr` or `ru`, used when `auto` has no clear match |
+| `translation.enabled` | `false` | `KEYSTONE_SEARCH_TRANSLATION_ENABLED` | Translate the visual terms before they reach CLIP |
+| `translation.backend` | `dictionary` | `KEYSTONE_SEARCH_TRANSLATION_BACKEND` | `none`, `dictionary` (local, no extra models) or `ollama` (an installed text-generation model) |
+| `translation.fallback_to_original` | `true` | `KEYSTONE_SEARCH_TRANSLATION_FALLBACK_TO_ORIGINAL` | Use the original visual text if Ollama fails. `false` returns Protect's standard search error instead. |
+| `translation.timeout_seconds` | `5` | `KEYSTONE_SEARCH_TRANSLATION_TIMEOUT_SECONDS` | Greater than `0`, at most `60` |
+| `translation.cache_size` | `256` | `KEYSTONE_SEARCH_TRANSLATION_CACHE_SIZE` | Ollama translation cache entries, `0` to `4096`. `0` disables the cache. |
+| `translation.ollama.base_url` | empty | `KEYSTONE_SEARCH_TRANSLATION_OLLAMA_BASE_URL` | HTTP(S) URL without credentials, query or fragment. Empty reuses `vision.base_url` when `vision.provider` is `ollama`, otherwise `http://127.0.0.1:11434`. |
+| `translation.ollama.model` | empty | `KEYSTONE_SEARCH_TRANSLATION_OLLAMA_MODEL` | Model name without whitespace. Empty reuses `vision.model` for Ollama vision; with another vision provider, set it explicitly. |

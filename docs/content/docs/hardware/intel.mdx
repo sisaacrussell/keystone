@@ -1,0 +1,190 @@
+---
+title: Intel GPU / NPU (OpenVINO & VA-API)
+description: Run Keystone's ONNX models on an Intel GPU or NPU with OpenVINO, and decode and transcode AI Port video with VA-API.
+---
+
+On compatible Intel GPUs (such as Alder Lake, Raptor Lake, N100, Core Ultra, or Arc), Keystone can offload supported ONNX models to OpenVINO and AI Port video decode to VA-API. Neither is required: without them, the models run on the CPU and video is decoded in software.
+
+## Supported hardware and images [#supported-hardware]
+
+- The [Home Assistant OS app](/docs/install/home-assistant/#hardware-acceleration) uses the Intel image on amd64 and gets GPU access without extra setup.
+- The amd64 Intel images for [Docker Compose](#docker-compose) and [Unraid](/docs/install/unraid/#gpu-acceleration) also bundle Intel's legacy compute drivers for Gen8, Gen9, and Gen11 graphics. The legacy drivers ship in `:latest-intel` from v0.1.7. A community member [ran seven Keystone ONNX models on a Coffee Lake UHD 630](https://github.com/seeARMS/keystone/issues/126) with these drivers. See [Intel's legacy platform matrix](https://github.com/intel/compute-runtime/blob/master/documentation/LEGACY_PLATFORMS.md) for driver coverage.
+- For Linux and Proxmox hosts outside Docker, the native installers can set up OpenVINO and VA-API for you. See the [native installer guidance](/docs/install/proxmox-linux/#gpu-acceleration) and [Native installs](#native-installs).
+
+## Docker Compose [#docker-compose]
+
+Run these commands in your Keystone Compose directory on a Linux amd64 host with a `/dev/dri/renderD*` device. Use the current setup script so it can record the render device's owning group as `KEYSTONE_RENDER_GID` in `.env`.
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/seeARMS/keystone/main/docker-compose.intel.yml
+curl -fsSLO https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/setup-compose.py
+python3 setup-compose.py
+docker compose -f docker-compose.yml -f docker-compose.intel.yml up -d
+```
+
+- In a repository checkout, use the included override and run `python3 scripts/setup-compose.py` for setup.
+- Keep both `-f` options on later Compose commands, including image updates.
+- The override appends `-intel` to `KEYSTONE_IMAGE_TAG` for Keystone, so set the base tag in `.env` (for example `edge`).
+- If your host has multiple GPUs, set `KEYSTONE_RENDER_GID` to the owning group of the node selected by `acceleration.ffmpeg_device`.
+
+### Built-in caption model without /dev/dri [#openvino-cpu]
+
+For the [built-in OpenVINO caption model](/docs/features/event-descriptions/#openvino) on a host without `/dev/dri`, use `docker-compose.openvino-cpu.yml` in place of `docker-compose.intel.yml`. It selects the `-intel` image without the device passthrough, which Docker refuses on a host that has no `/dev/dri`. `setup-compose.py` picks the right one when `vision.provider` is `openvino`.
+
+### Software decode with the Intel override [#software-decode]
+
+The Intel Compose override supplies `KEYSTONE_ACCEL_FFMPEG_HWACCEL=auto`. To use software decode with this override, set `KEYSTONE_ACCEL_FFMPEG_HWACCEL=none` in `.env`. An explicit environment value takes precedence over `config.yaml`.
+
+## Native installs [#native-installs]
+
+On x86-64 Linux, the Proxmox and Debian/Ubuntu installers offer OpenVINO inference and VA-API decoding when they detect an Intel GPU during interactive setup, and `KEYSTONE_ACCEL=intel` requests the Intel runtime explicitly. See [GPU acceleration](/docs/install/proxmox-linux/#gpu-acceleration) for the installer options.
+
+For other native installs, install compatible OpenVINO and VA-API drivers for your hardware and replace the CPU ONNX Runtime wheel after installing Keystone:
+
+```bash
+pip uninstall -y onnxruntime
+pip install 'onnxruntime-openvino>=1.21.0' 'openvino>=2025.0.0'
+# Only for vision.provider: openvino (built-in caption model):
+pip install 'openvino-genai>=2026.2.0'
+```
+
+## Configuration [#configuration]
+
+Configure inference and video acceleration under `acceleration` in `config.yaml`. See [`acceleration`](/docs/reference/configuration/models-and-hardware/#acceleration) for every key.
+
+```yaml title="config.yaml"
+acceleration:
+  enabled: true                  # Set false for CPU inference and software video decode
+  provider: auto                  # auto | cpu | openvino | coreml | cuda | migraphx
+  openvino_device: "AUTO:GPU,CPU" # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU (Keystone drops CPU from AUTO lists)
+  ffmpeg_hwaccel: auto            # none | auto | vaapi | videotoolbox (AI Port decode)
+```
+
+Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone's service environment to force CPU inference and software decoding and disable hardware transcoding. The default is `true`, which allows the configured providers to be used when available. To install the `acceleration.enabled` switch before the next versioned release is tagged, set `release=main` in the [Proxmox or Linux install command](/docs/install/proxmox-linux/).
+
+### Fallback to the CPU [#fallback]
+
+- If OpenVINO fails to initialize, Keystone logs a warning and falls back to CPU automatically.
+- An `AUTO` device runs models on the GPU or NPU that OpenVINO finds, and on ONNX Runtime's CPU provider when there is none or the GPU fails.
+- OpenVINO's CPU plugin can use several GB more memory. It runs models only with `openvino_device: CPU`, or when ONNX Runtime retries a model that failed to compile on an NPU.
+- Active providers show up on the status dashboard and in `/api/status`.
+- At AI Port startup, Keystone warns and uses software decode if an explicitly requested `vaapi` or `videotoolbox` backend is unavailable. With `ffmpeg_hwaccel: auto`, startup fallback is silent.
+- `ffmpeg_hwaccel: auto` uses VA-API only when FFmpeg can initialize it and run `scale_vaapi` video processing. Intel Gen 9 and Gen 9.5 GPUs such as the UHD 630 can fail that check with the free `intel-media-va-driver`, which lacks video processing support, and then use software decode.
+- The AI Port analyzer tries VA-API decoding even when the camera's H.264 profile differs from the profiles the driver advertises. This lets compatible Baseline cameras use hardware decoding on Intel drivers that advertise Constrained Baseline.
+
+### OpenVINO cache and defaults [#openvino-cache]
+
+- Compiled OpenVINO blobs are cached in `<state_dir>/ov_cache` across restarts (`acceleration.openvino_cache_dir`).
+- Precision defaults to `openvino_precision: FP16` (GPU/NPU only).
+- VA-API defaults to `ffmpeg_device: /dev/dri/renderD128`.
+
+### One OpenVINO with the built-in caption model [#one-openvino]
+
+`onnxruntime-openvino` bundles its own copy of OpenVINO, with its own GPU plugin. The [built-in caption model](/docs/features/event-descriptions/#openvino) runs on the `openvino` package, so with `vision.provider: openvino` two OpenVINO GPU plugins can share one Intel GPU in the same process. When both run at the same time, the caption model can crash Keystone with a segmentation fault (exit code 139).
+
+With `vision.provider: openvino` on an AI Key instance (`device.enabled: true`), Keystone therefore compiles its ONNX models for the GPU with the `openvino` package as well (`acceleration.openvino_onnx_backend: auto`), so one GPU plugin serves every model and they still run in parallel. An AI-Port-only instance starts no caption model, so `auto` keeps ONNX Runtime's OpenVINO provider there. Set `openvino_onnx_backend: onnxruntime` to keep ONNX Runtime's OpenVINO provider, or `openvino` to use the `openvino` package without the caption model. If the `openvino` package can't compile a model, Keystone logs a warning and runs that model on the CPU, since ONNX Runtime's OpenVINO provider would load the second GPU plugin again.
+
+Both backends need `onnxruntime-openvino` installed: Keystone only picks an OpenVINO device when ONNX Runtime reports its OpenVINO provider, so without it every ONNX model runs on the CPU, also with `openvino_onnx_backend: openvino`.
+
+## GPU resets [#gpu-resets]
+
+### Linux xe driver (Xe2/Xe3) [#xe-driver]
+
+OpenVINO's GPU plugin can hit a CCS page fault / `Engine memory CAT error` on Intel Linux `xe` drivers (Xe2/Xe3) when Intel compute-runtime (NEO) packs pooled OpenCL USM buffers against an unmapped 16 MiB boundary.
+
+Keystone sets `GPU_ENABLE_LARGE_ALLOCATIONS=YES` by default on GPU sessions (`acceleration.openvino_gpu_large_allocations: true`) to bypass that pool.
+
+<Callout type="warn" title="onnxruntime-openvino 1.24 / OpenVINO 2025.4">
+
+With `onnxruntime-openvino 1.24` / OpenVINO 2025.4, OpenVINO's `AUTO` plugin strips the property. Keystone passes a single matching GPU as `GPU` rather than through `AUTO`. If your host has several GPUs, or a GPU and an NPU, set `openvino_device: GPU` (or `GPU.1` for a second GPU) directly.
+
+</Callout>
+
+### Automatic recovery [#gpu-recovery]
+
+If a GPU reset still drops the OpenCL context (`CL_OUT_OF_RESOURCES`):
+
+1. After 3 device-lost errors within 2 minutes, Keystone logs the cause and exits with code `75` so systemd or Docker restarts it with a fresh context.
+2. If that happens 3 times within 30 minutes, Keystone starts on CPU instead to prevent a restart loop, and the dashboard flags the GPU as suspended.
+
+A manual restart clears that history and retries the GPU:
+
+<Tabs items={['Linux / Proxmox LXC', 'Docker Compose']}>
+<Tab value="Linux / Proxmox LXC">
+
+```bash
+systemctl restart keystone
+```
+
+</Tab>
+<Tab value="Docker Compose">
+
+```bash
+docker compose restart
+```
+
+</Tab>
+</Tabs>
+
+Tune or disable recovery with `acceleration.restart_on_gpu_loss`, `gpu_loss_max_restarts`, and `gpu_loss_window_minutes`. Set `restart_on_gpu_loss: false` if running without a process supervisor.
+
+```yaml title="config.yaml"
+acceleration:
+  restart_on_gpu_loss: true
+  gpu_loss_max_restarts: 3          # after this many GPU-loss restarts...
+  gpu_loss_window_minutes: 30       # ...within this window, start on the CPU instead
+```
+
+## AI Port VA-API transcoding [#va-api-transcoding]
+
+Use native H.264 on the camera whenever it supports it. H.264 passes through without transcoding and avoids saturating a single iGPU's Quick Sync video engine when running several 2K or 4K cameras.
+
+`acceleration.ffmpeg_transcode` controls the H.264 encoder used when the AI Port relay cannot pass through a camera's video.
+
+| Mode | Relay behavior |
+| --- | --- |
+| `auto` (default) | Use VA-API for both decoding and encoding when `ffmpeg_hwaccel` is `auto` or `vaapi` and the configured render node is accessible. |
+| `none` | Disable the relay's automatic transcoding. |
+| `vaapi` | Use VA-API encoding when the configured render node is accessible. The relay uses VA-API decoding with `ffmpeg_hwaccel: auto` or `vaapi`, and software decoding with `none` or `videotoolbox`. |
+
+The encoder uses `ffmpeg_device` (default `/dev/dri/renderD128`). In Docker, pass the render device through and give Keystone read and write access. The source resolution must fit the encoder's limits. For example, an Intel UHD P630 driver may cap the encode width at 4096 pixels.
+
+### Rate control [#rate-control]
+
+`ffmpeg_transcode_rc_mode: bitrate` (the default) starts with an 8 Mbps target and 12 Mbps maximum. If FFmpeg reports that the VA-API driver's supported modes are incompatible with those settings and lists constant quantization parameter (CQP) among them, the relay automatically retries with CQP using `ffmpeg_transcode_qp` (default 26).
+
+Set `ffmpeg_transcode_rc_mode: cqp` to use CQP from the first attempt. Valid QP values range from 1 to 51. Lower values generally preserve more detail and produce larger recordings. With CQP, bandwidth and storage use vary with scene complexity.
+
+### Older Intel GPUs [#older-intel-gpus]
+
+For an older Intel GPU with unstable HEVC decoding, the following configuration uses software decoding, VA-API encoding, and OpenVINO GPU inference. Software HEVC decoding increases CPU use, especially with high-resolution streams or several cameras.
+
+For Docker, including Unraid, set the equivalent variables or update the mounted `config.yaml`.
+
+<Tabs items={['config.yaml', 'Docker .env']}>
+<Tab value="config.yaml">
+
+```yaml title="config.yaml"
+acceleration:
+  provider: openvino
+  openvino_device: GPU
+  ffmpeg_hwaccel: none
+  ffmpeg_transcode: vaapi
+  ffmpeg_transcode_rc_mode: cqp
+  ffmpeg_transcode_qp: 26
+```
+
+</Tab>
+<Tab value="Docker .env">
+
+```dotenv title=".env"
+KEYSTONE_ACCEL_PROVIDER=openvino
+KEYSTONE_ACCEL_OPENVINO_DEVICE=GPU
+KEYSTONE_ACCEL_FFMPEG_HWACCEL=none
+KEYSTONE_ACCEL_FFMPEG_TRANSCODE=vaapi
+KEYSTONE_ACCEL_FFMPEG_TRANSCODE_RC_MODE=cqp
+KEYSTONE_ACCEL_FFMPEG_TRANSCODE_QP=26
+```
+
+</Tab>
+</Tabs>

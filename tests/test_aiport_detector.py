@@ -10,6 +10,7 @@ from keystone.aiport_detector import (
     Detection,
     SmartDetectTracker,
     SmartLine,
+    SmartZone,
     SnapshotRingBuffer,
     crop_detection_jpeg,
     parse_protect_lines,
@@ -422,15 +423,18 @@ def _norm(rect, size=(1920, 1080)):
 
 
 @pytest.mark.parametrize(
-    ("rect", "side", "region"),
+    ("rect", "size", "side", "region"),
     [
-        ((900, 300, 1000, 800), 512, 650),  # tall person: 1.3 x 500px square, capped at 512
-        ((1850, 700, 1910, 900), 260, 260),  # at the right edge: shifted inside, never squashed
-        ((800, 0, 1200, 1080), 512, 1080),  # taller than the frame: clamped to the frame height
+        ((900, 300, 1000, 800), (1920, 1080), 512, 650),  # tall person: 1.3 x 500px square, capped at 512
+        ((1850, 700, 1910, 900), (1920, 1080), 260, 260),  # at the right edge: shifted inside, never squashed
+        ((800, 0, 1200, 1080), (1920, 1080), 512, 1080),  # taller than the frame: clamped to the frame height
+        ((612, 552, 660, 600), (1920, 1080), 256, 256),  # tiny 48x48 animal expands to 256x256 context square
+        ((1880, 370, 1920, 418), (1920, 1080), 256, 256),  # tiny edge box expands and shifts cleanly inside
+        ((400, 300, 436, 336), (1280, 720), 180, 180),  # 720p caps the context floor at short_side // 4
     ],
 )
-def test_detection_snapshot_is_square_around_whole_box(rect, side, region):
-    jpeg, w, h = crop_detection_jpeg(_canvas(rect), _norm(rect))
+def test_detection_snapshot_is_square_around_whole_box(rect, size, side, region):
+    jpeg, w, h = crop_detection_jpeg(_canvas(rect, size=size), _norm(rect, size=size))
     assert (w, h) == (side, side)
     with Image.open(BytesIO(jpeg)) as img:
         assert img.size == (side, side)
@@ -452,3 +456,188 @@ def test_leave_snapshots_are_square_and_full_fov_keeps_frame_resolution():
     with Image.open(BytesIO(snapshots.get(snap["smartDetectSnapshot"]))) as img:
         assert img.size == (512, 512)
     assert (leave["smartDetectSnapshotFullFoVWidth"], leave["smartDetectSnapshotFullFoVHeight"]) == (1920, 1080)
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected", "winning_color"),
+    [
+        ({}, [("person", 66), ("animal", 75), ("vehicle", 98), ("vehicle", 97)], "red"),
+        ({"thumbnail_priority": ()}, [("vehicle", 98), ("vehicle", 97), ("vehicle", 96), ("vehicle", 95)], "blue"),
+        (
+            {"thumbnail_priority": ("person", "animal", "person", "vehicle")},
+            [("person", 66), ("animal", 75), ("vehicle", 98), ("vehicle", 97)],
+            "red",
+        ),
+    ],
+    ids=["default", "disabled", "duplicate-type"],
+)
+def test_thumbnail_priority_applies_before_track_cap(settings, expected, winning_color):
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), confirm_hits=1, **settings)
+    vehicles = [
+        replace(_person(x, w=0.10), object_type="vehicle", confidence=score)
+        for x, score in zip((0.07, 0.27, 0.47, 0.67), (0.95, 0.96, 0.97, 0.98), strict=True)
+    ]
+    person = replace(_person(0.84), confidence=0.66)
+    animal = replace(_person(0.27, y=0.76, h=0.14), object_type="animal", confidence=0.75)
+    tracker.update(vehicles, _frame("blue"), wall_ms=1000, stream_ms=0)
+    (moving,) = tracker.update([*vehicles, person, animal], _frame("red"), wall_ms=1500, stream_ms=500)
+    assert len(moving["descriptors"]) == 6
+    (leave,) = tracker.update([], b"", wall_ms=7000, stream_ms=6000)
+    descriptors = leave["descriptors"]
+    snapshots = leave["smartDetectSnapshots"]
+    assert [(desc["objectType"], desc["confidenceLevel"]) for desc in descriptors] == expected
+    assert [snap["smartDetectSnapshotType"] for snap in snapshots] == [kind for kind, _ in expected]
+    assert [snap["trackerID"] for snap in snapshots] == [desc["trackerID"] for desc in descriptors]
+    assert tracker.snapshots.get(leave["smartDetectSnapshotFullFoV"]) == _frame(winning_color)
+
+
+@pytest.mark.parametrize("settings", [{}, {"thumbnail_priority": ()}, {"thumbnail_priority": ("person", "animal")}])
+def test_thumbnail_priority_keeps_package_ahead_of_unranked_vehicle(settings):
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), allowed_types={"package", "vehicle"}, **settings)
+    vehicle = replace(_person(0.67), object_type="vehicle", confidence=0.95)
+    package = replace(_person(0.27, h=0.12), object_type="package", confidence=0.58)
+    tracker.update([vehicle, package], _frame("blue"), wall_ms=1000, stream_ms=0)
+    (leave,) = tracker.update([], b"", wall_ms=7000, stream_ms=6000)
+    assert [snap["smartDetectSnapshotType"] for snap in leave["smartDetectSnapshots"]] == ["package", "vehicle"]
+
+
+def test_thumbnail_priority_keeps_line_crossing_tiebreaker_within_type():
+    line = SmartLine(7, (500, 0), (500, 1000), (400, 500), direction="A2B", object_types={"person"})
+    tracker = SmartDetectTracker(
+        "CAM", SnapshotRingBuffer(), confirm_hits=1, lines=[line], thumbnail_priority=("person", "vehicle")
+    )
+    vehicle = replace(_person(0.67), object_type="vehicle", confidence=0.98)
+    other_person = replace(_person(0.10), confidence=0.90)
+    for wall_ms, x in [(1000, 0.415), (1500, 0.455)]:
+        crosser = replace(_person(x), confidence=0.73)
+        tracker.update([vehicle, other_person, crosser], _frame("blue"), wall_ms=wall_ms, stream_ms=wall_ms - 1000)
+    (leave,) = tracker.update([], b"", wall_ms=7000, stream_ms=6000)
+    assert [(d["objectType"], d["confidenceLevel"], d["lines"]) for d in leave["descriptors"]] == [
+        ("person", 73, [7]), ("person", 90, []), ("vehicle", 98, []),
+    ]
+
+
+def test_thumbnail_priority_retains_package_snapshot_and_closes_all_zones():
+    person_zone = SmartZone(zone_id=1, polygon=[(0, 0), (600, 0), (600, 1000), (0, 1000)])
+    package_zone = SmartZone(zone_id=2, polygon=[(600, 0), (1000, 0), (1000, 1000), (600, 1000)])
+    tracker = SmartDetectTracker(
+        "CAM",
+        SnapshotRingBuffer(),
+        allowed_types={"person", "package"},
+        zones=[person_zone, package_zone],
+        confirm_hits=1,
+    )
+    people = [
+        replace(_person(x, w=0.08), confidence=score)
+        for x, score in zip((0.05, 0.18, 0.31, 0.44), (0.81, 0.85, 0.90, 0.94), strict=True)
+    ]
+    package = replace(_person(0.75, w=0.10, h=0.12), object_type="package", confidence=0.58)
+    (enter,) = tracker.update([*people, package], _frame("blue"), wall_ms=1000, stream_ms=0)
+    assert set(enter["zonesStatus"]) == {"1", "2"}
+    (leave,) = tracker.update([], b"", wall_ms=7000, stream_ms=6000)
+    assert set(leave["zonesStatus"]) == {"1", "2"}
+    assert all(entry["status"] == "leave" for entry in leave["zonesStatus"].values())
+    assert [(s["smartDetectSnapshotType"], d["confidenceLevel"]) for s, d in zip(
+        leave["smartDetectSnapshots"], leave["descriptors"], strict=True
+    )] == [("person", 94), ("person", 90), ("person", 85), ("package", 58)]
+
+
+@pytest.mark.parametrize(
+    ("priority", "expected_order", "winning_color"),
+    [
+        (("licensePlate", "person", "vehicle"), [("vehicle", "ABC123"), ("person", ""), ("vehicle", "")], "blue"),
+        (("person", "licensePlate"), [("person", ""), ("vehicle", "ABC123"), ("vehicle", "")], "red"),
+        (("person", "animal", "package", "vehicle"), [("person", ""), ("vehicle", ""), ("vehicle", "ABC123")], "red"),
+    ],
+)
+def test_thumbnail_priority_applies_license_plate_rank_to_plated_vehicle(priority, expected_order, winning_color):
+    tracker = SmartDetectTracker(
+        "CAM",
+        SnapshotRingBuffer(),
+        allowed_types={"person", "vehicle", "licensePlate"},
+        confirm_hits=1,
+        thumbnail_priority=priority,
+    )
+    plated_vehicle = replace(_person(0.67, w=0.12), object_type="vehicle", confidence=0.88)
+    plain_vehicle = replace(_person(0.84, w=0.12), object_type="vehicle", confidence=0.96)
+    person = replace(_person(0.15), confidence=0.72)
+    (enter,) = tracker.update([plated_vehicle], _frame("blue"), wall_ms=1000, stream_ms=0)
+    vehicle_tid = enter["descriptors"][0]["trackerID"]
+    assert tracker.set_plate(vehicle_tid, "ABC123", 0.95, [("ABC123", 0.95)])
+    tracker.update([plated_vehicle, plain_vehicle, person], _frame("red"), wall_ms=1500, stream_ms=500)
+    (leave,) = tracker.update([], b"", wall_ms=7000, stream_ms=6000)
+    assert [(d["objectType"], d["name"]) for d in leave["descriptors"]] == expected_order
+    assert tracker.snapshots.get(leave["smartDetectSnapshotFullFoV"]) == _frame(winning_color)
+
+
+def test_leave_clock_best_wall_matches_published_track_timestamps():
+    """Every leave snapshot's clockBestWall must match an emitted enter/moving descriptor timestamp."""
+    tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer(), moving_interval_ms=500)
+    frame = _canvas((612, 552, 660, 600))
+    box_a = (0.319, 0.511, 0.344, 0.555)
+    box_b = (0.700, 0.511, 0.725, 0.555)
+
+    def det_a(conf: float) -> Detection:
+        return Detection("animal", conf, (319, 511, 25, 44), box_a, from_crop=True)
+
+    def det_b(conf: float) -> Detection:
+        return Detection("animal", conf, (700, 511, 25, 44), box_b, from_crop=True)
+
+    published: dict[int, set[int]] = {}
+
+    def record(events):
+        for ev in events:
+            if ev["edgeType"] in {"enter", "moving"}:
+                for desc in ev["descriptors"]:
+                    published.setdefault(desc["trackerID"], set()).add(desc["timestamp"])
+        return events
+
+    # 1. Tentative hit 1 (higher conf=0.72 at t=1000) confirms on hit 2 (lower conf=0.65 at t=1500):
+    # best_wall_ms must re-anchor to the published enter timestamp (1500), not unpublished 1000.
+    assert record(tracker.update([det_a(0.72)], frame, wall_ms=1000, stream_ms=1000)) == []
+    evs_enter = record(tracker.update([det_a(0.65)], frame, wall_ms=1500, stream_ms=1500))
+    assert [e["edgeType"] for e in evs_enter] == ["enter"]
+    tid_a = evs_enter[0]["descriptors"][0]["trackerID"]
+
+    # 2. Confidence upgrade on the identical box at +490ms (< moving_interval_ms=500) must emit
+    # moving so clockBestWall=1990 is present in Protect's smartDetectTracks.
+    evs_up = record(tracker.update([det_a(0.75)], frame, wall_ms=1990, stream_ms=1990))
+    assert [e["edgeType"] for e in evs_up] == ["moving"]
+    assert evs_up[0]["descriptors"][0]["timestamp"] == 1990
+
+    # 3. A second track confirming and joining the open event < 500ms after the last moving event
+    # must emit moving immediately with its own published timestamp (2200).
+    record(tracker.update([det_a(0.66), det_b(0.70)], frame, wall_ms=2050, stream_ms=2050))
+    evs_join = record(tracker.update([det_a(0.66), det_b(0.64)], frame, wall_ms=2200, stream_ms=2200))
+    assert [e["edgeType"] for e in evs_join] == ["moving"]
+
+    (leave,) = tracker.update([], b"", wall_ms=8000, stream_ms=8000)
+    assert leave["edgeType"] == "leave"
+    snaps = {s["trackerID"]: s["clockBestWall"] for s in leave["smartDetectSnapshots"]}
+    assert snaps[tid_a] == 1990
+    assert len(snaps) == 2
+    for tid, best_wall in snaps.items():
+        assert best_wall in published[tid], (tid, best_wall, published)
+
+
+def test_reanchoring_on_monochrome_confirm_preserves_reentry_appearance():
+    """Re-anchoring best_wall_ms on first publish must not lose a tentative frame's color signature."""
+    tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer(), reentry_ms=8000)
+    base1 = _person(0.85)
+    base2 = _person(0.80)
+    p1 = Detection("person", 0.75, base1.box_1000, base1.box_norm)
+    p2 = Detection("person", 0.70, base2.box_1000, base2.box_norm)
+    color_frame = _scene((p1, "red"))
+    gray_frame = _scene((p2, (180, 180, 180)))
+
+    # Tentative hit 1 in color, confirming hit 2 in monochrome -> enter published at t=1500.
+    assert tracker.update([p1], color_frame, wall_ms=1000, stream_ms=1000) == []
+    (enter,) = tracker.update([p2], gray_frame, wall_ms=1500, stream_ms=1500)
+    assert enter["edgeType"] == "enter"
+    tid = enter["descriptors"][0]["trackerID"]
+
+    # Person leaves view and enters the reentry hold, then returns in color -> must keep same ID!
+    assert tracker.update([], _scene(), wall_ms=5500, stream_ms=5500) == []
+    evs_return = tracker.update([_person(0.85)], color_frame, wall_ms=6500, stream_ms=6500)
+    assert [e["edgeType"] for e in evs_return] == ["moving"]
+    assert evs_return[0]["descriptors"][0]["trackerID"] == tid

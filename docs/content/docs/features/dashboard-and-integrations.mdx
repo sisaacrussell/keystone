@@ -1,0 +1,298 @@
+---
+title: Dashboard, metrics and integrations
+description: Keystone's local status dashboard and activity history, its Prometheus metrics, and webhook and MQTT notifications for Home Assistant or ntfy.
+icon: Activity
+---
+
+Keystone runs a local status dashboard that shows whether each feature is working, which cameras are paired and what Keystone has done recently. The same web server exposes Prometheus metrics. Keystone can also send each event description to a webhook or an MQTT broker, for example for Home Assistant or ntfy.
+
+Try the [live demo](https://keystone.armstr.ng/demo/) to see the dashboard with sample data.
+
+<ThemeImage
+  light="/docs/images/dashboard-light.webp"
+  dark="/docs/images/dashboard-dark.webp"
+  alt="Keystone's local status dashboard: overall health, service cards, paired cameras and the activity feed"
+  width={2000}
+  height={1344}
+  caption="Keystone's status dashboard at port 8088, with live service cards, hardware badge and activity feed."
+/>
+
+## Status dashboard [#dashboard]
+
+Keystone runs a local status page on `127.0.0.1:8088` (no login).
+
+- **On the Keystone host:** open `http://127.0.0.1:8088`.
+- **On a headless host:** tunnel it over SSH, then open `http://127.0.0.1:8088` on your own computer:
+
+  ```bash
+  ssh -L 8088:127.0.0.1:8088 user@192.0.2.50
+  ```
+
+- **From the LAN:** set `web.bind_host: 0.0.0.0` in `config.yaml` (or `KEYSTONE_WEB_BIND_HOST=0.0.0.0`) on a trusted LAN, and open `http://<host-ip>:8088`. The Docker setup script and the Linux installer can do this for you: answer `y` when they ask **Expose status dashboard on LAN**. See [Security](#security) before you do this.
+- **Home Assistant:** select **Open Web UI** on the app's **Info** tab, or turn on **Show in sidebar** there. The dashboard opens inside Home Assistant through Ingress, so it uses your Home Assistant login and also works remotely. It is not published on a LAN port, so `http://<host-ip>:8088` does not open it. See the [Home Assistant install guide](/docs/install/home-assistant/).
+- **Extra AI Port instances:** each AI Port dashboard lists only cameras paired to that instance, and the primary dashboard's AI Port camera list shows only its own pairings. To view a standalone port's cameras, set `KEYSTONE_AIPORT_WEB_ENABLED=true` and open `http://<AI-Port-IP>:8088/#cameras` from your trusted LAN. See [Multiple AI Ports](/docs/features/third-party-cameras/#multiple-ai-ports).
+
+### What it shows [#what-it-shows]
+
+- **Overall health** at the top, with a summary such as **All systems operational** or the services that need attention.
+- **Service cards** for **Protect control**, **Find Anything**, **Vision captions**, **Speech to text**, **Face recognition**, **License plates**, **Face enhance** and the **Virtual AI Port**. Every card shows whether the service is **Ready**, **Off / Disabled** (with the config key to turn it on), **Off in Protect** (when Protect itself has Speech-to-Text turned off), or reporting an error.
+- **The hardware badge** at the top right, for example **CPU** or **OpenVINO · GPU**. Select it to see the detected hardware, the execution provider for each model and the video decode backend.
+- **Cameras:** the paired cameras, with frames analyzed and events for the selected period. See [Activity history](#activity-history).
+- **Activity:** a feed of captions, detections, faces, plates, audio events, packages, transcripts, on-demand summaries and Enhance Face runs. Select an entry to see its description, tags, identities, plates, transcript, processing details and the raw event.
+
+The **Find Anything** card shows the search database state, the number of text and image queries served and the progress of [backfill](/docs/features/find-anything/#backfill). The **Virtual AI Port** card warns when a camera has at least 5 seconds of lag or 5 skipped frames in the last 5 minutes. You can switch between light and dark themes from the header.
+
+<Callout title="Not seeing descriptions or transcripts?">
+
+Open the dashboard and check the service cards first. Each card shows whether the feature is **Ready**, **Off / Disabled** (with the config key to turn it on), **Off in Protect**, or reporting an error.
+
+In Protect's event player, click the **NeXT AI Summary** sparkle icon in the player toolbar to open saved event descriptions. It starts collapsed until clicked once.
+
+**Speech-to-Text** transcribes spoken audio from camera microphones into text. Keystone does not generate spoken audio narration of descriptions.
+
+</Callout>
+
+### Settings [#web-settings]
+
+```yaml title="config.yaml"
+web:
+  enabled: true
+  bind_host: 127.0.0.1              # Localhost by default; set to 0.0.0.0 or put behind a reverse proxy for LAN access
+  port: 8088
+  allowed_clients: []               # Optional IPs/CIDRs allowed to open the dashboard; empty allows any client
+```
+
+| Setting | Environment variable | Default | What it does |
+| --- | --- | --- | --- |
+| `web.enabled` | `KEYSTONE_WEB_ENABLED` | `true` | Turns the dashboard, its JSON API and `/metrics` on or off. |
+| `web.bind_host` | `KEYSTONE_WEB_BIND_HOST` | `127.0.0.1` | Address the dashboard listens on. |
+| `web.port` | `KEYSTONE_WEB_PORT` | `8088` | Dashboard port. |
+| `web.allowed_clients` | `KEYSTONE_WEB_ALLOWED_CLIENTS` (comma-separated) | `[]` | Client IPs or CIDRs allowed to open the dashboard. Empty allows any client. |
+
+See [`web`](/docs/reference/configuration/core/#web) in the configuration reference.
+
+### Security [#security]
+
+- The dashboard binds to `127.0.0.1:8088` by default so captions and metadata are not exposed unauthenticated on the LAN. Set `web.bind_host: 0.0.0.0` (or `KEYSTONE_WEB_BIND_HOST`) only on a trusted management network or behind an authenticating reverse proxy.
+- To limit who can open it, list client IPs or CIDRs in `web.allowed_clients` (or comma-separated in `KEYSTONE_WEB_ALLOWED_CLIENTS`). Other clients get `403` everywhere except `/healthz`.
+- Keystone checks the connecting address, so behind a reverse proxy, list the proxy and restrict browsers at the proxy.
+- The Home Assistant app uses `allowed_clients` to serve the dashboard only through Ingress.
+- The page is fully self-contained (no CDN or remote fonts) and is served with a hash-pinned Content-Security-Policy that only allows its own scripts and same-origin API calls.
+
+### Endpoints [#endpoints]
+
+All endpoints are on the dashboard port and follow `web.allowed_clients`, except `/healthz`.
+
+| Path | Returns |
+| --- | --- |
+| `/` | The dashboard page, with a status snapshot embedded so it paints at once; it then polls the JSON endpoints while open |
+| `/api/status` | The full status snapshot as JSON, the same data the service cards use |
+| `/api/events` | Recent event captions as JSON |
+| `GET /api/events/{event_id}/frames` | Up to eight recent keyframes with epoch timestamps, offsets from the first frame (both in milliseconds), and JPEG data URLs |
+| `GET /api/events/{event_id}/clip.mp4` | Silent H.264 playback with epoch millisecond headers `X-Clip-Start-Ms` and `X-Clip-End-Ms` |
+| `/api/activity` | Recent activity as JSON |
+| `/api/history` | Activity history queries used by the Activity time selector, search and filters |
+| `/healthz` | `{"ok": true}` while Keystone is running, for liveness probes |
+| `/metrics` | [Prometheus metrics](#metrics) |
+
+Event frames expire after 24 hours (bounded to 120 events and 24 MiB in memory); expired entries are never returned and are pruned on subsequent cache activity. Unknown, evicted, and expired events return HTTP 404.
+
+Event clips are available when the dashboard is enabled. By default, the same clients that can read event frames can fetch clips. If `web.allowed_clients` is empty, anyone who can reach the dashboard can retrieve recent clips. FFmpeg with libx264 and ffprobe are required.
+
+To require an additional credential for clips, set a strong secret in the Keystone service environment as `KEYSTONE_EVENT_CLIP_TOKEN` and restart Keystone. Clients must then send `Authorization: Bearer <token>` over a trusted private network or HTTPS. The token never overrides the dashboard allowlist.
+
+Only new Protect video caption jobs supply clips. For events up to 30 seconds Keystone requests the event with a short lead-in. Longer events use the available caption window. Original exports (which can include audio) stay in memory for up to three minutes, limited to 32 events, 48 MiB each and 96 MiB total. Keystone uses temporary files during conversion and returns only silent video, up to 40 seconds and 8 MiB. Missing or expired clips return 404. If a token is required, missing or incorrect credentials return 401. A busy or unavailable encoder returns 503.
+
+Useful `/api/status` fields include `search.semanticIndex.ready` (false with zero tags while the search index loads at startup), `embeddings.modelProfile` (the active Find Anything model profile) and the AI Port's per-camera `framesAnalyzed` and `eventsEmitted` counters, which reset on restart.
+
+## Activity history [#activity-history]
+
+Keystone keeps 30 days of activity in `<state_dir>/activity.sqlite3`. Only the 20 most recent entries can retain thumbnail images. Keep the state directory across upgrades and restarts (Docker Compose already mounts it). History starts with the first run of a version that supports it. Events discarded by an older version are unavailable.
+
+- **Time selector:** use the Activity time selector to browse the **Last hour**, **Last 24 hours**, **Last 7 days** or **Last 30 days**. Timestamps use your browser's local time and show when Keystone recorded each item.
+- **Search and filters:** search (cameras, captions, plates) and the category filters (**All**, **Detections**, **Captions**, **Faces**, **Plates**, **Audio**, **Packages**) cover the selected period, including older pages.
+- **Cameras table:** the Cameras table uses the same period for its **Events** column, which counts AI Port smart detection and audio messages. One detection can produce several messages as it starts, updates, and ends. **Frames** are counted since startup.
+
+If the database becomes unavailable, the dashboard shows recent activity and camera counts from the current session. Keystone retries buffered writes when storage recovers and marks known gaps in the archive. Restarting while the database is still unwritable loses entries held only in memory.
+
+The dashboard is a React + [shadcn/ui](https://ui.shadcn.com) app compiled into a single self-contained HTML file that ships inside Keystone, so it needs no internet access and no Node.js at runtime. Keystone embeds a status snapshot in the page and polls for updates while the dashboard is open. To change or rebuild the dashboard, see [Development](/docs/reference/development/).
+
+## Prometheus metrics [#metrics]
+
+The dashboard port also serves `/metrics` in the Prometheus text format (exposition format `0.0.4`): adoption and connection state, queue depth, job and caption counts, caption timing, and local model inference runs and failures. It follows `web.allowed_clients` like the rest of the dashboard, and no client library or exporter is needed.
+
+Every value comes from the same status snapshot as `/api/status`, so the two never disagree. Counters are totals since Keystone started and reset when it restarts, which Prometheus's `rate()` and `increase()` already handle. A metric only appears once Keystone has a value for it.
+
+To scrape it from another machine, set `web.bind_host: 0.0.0.0` and add the Prometheus server to `web.allowed_clients`:
+
+```yaml title="prometheus.yml"
+scrape_configs:
+  - job_name: keystone
+    static_configs:
+      - targets: ["192.0.2.50:8088"]
+```
+
+In the Home Assistant app, the dashboard and `/metrics` are only reachable through Ingress.
+
+### Metric reference [#metric-reference]
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `keystone_build_info` | gauge | `version` | Keystone version; always `1` |
+| `keystone_adopted` | gauge | | `1` when Protect has adopted this AI Key |
+| `keystone_controller_connected` | gauge | | `1` while the control channel to Protect is connected |
+| `keystone_controller_connections_total` | counter | | Control-channel connections made to Protect |
+| `keystone_controller_commands_total` | counter | `command` | Control commands received from Protect, by command |
+| `keystone_discovery_datagrams_received_total` | counter | | UDP `10001` discovery datagrams received |
+| `keystone_discovery_replies_total` | counter | | UDP `10001` discovery replies attempted |
+| `keystone_discovery_socket_errors_total` | counter | | UDP `10001` discovery socket errors |
+| `keystone_search_connected` | gauge | | `1` while Protect's Find Anything channel is connected |
+| `keystone_search_queries_total` | counter | `kind` (`text`, `image`) | Find Anything queries served |
+| `keystone_search_semantic_index_ready` | gauge | | `1` when the semantic tag index is built |
+| `keystone_search_db_monitored` | gauge | | `1` when the search database is monitored |
+| `keystone_search_db_state` | gauge | `state` | Current search database state (`waiting`, `connected`, `unreachable`, `not_saving`, `query_failed` or `not_monitored`); the active state has value `1` |
+| `keystone_search_db_healthy` | gauge | | `1` when Protect has connected and no search database issue has been detected |
+| `keystone_jobs_queued` | gauge | `queue` (`live`, `retroactive`, `stt`) | Jobs waiting |
+| `keystone_jobs_active` | gauge | `queue` | Jobs running |
+| `keystone_jobs_total` | counter | `result` (`completed`, `failed`) | All jobs finished |
+| `keystone_retroactive_jobs_total` | counter | `result` | Retroactive backfill jobs finished |
+| `keystone_retroactive_images_total` | counter | `result` (`indexed`, `skipped`) | Images handled by retroactive backfill |
+| `keystone_stt_jobs_total` | counter | `result` | Speech-to-text jobs finished |
+| `keystone_enhance_jobs_total` | counter | `result` | Face enhancement jobs finished |
+| `keystone_caption_duration_seconds` | summary | | Time spent producing event captions (`_sum` and `_count`) |
+| `keystone_caption_last_duration_seconds` | gauge | | Duration of the most recent event caption |
+| `keystone_captions_skipped_total` | counter | `reason` | Event captions skipped by Keystone (for example `camera` or `object_type`) |
+| `keystone_caption_consecutive_failures` | gauge | | Caption jobs failed in a row since the last success |
+| `keystone_caption_last_success_timestamp_seconds` | gauge | | Unix time of the last successful caption |
+| `keystone_caption_last_error_timestamp_seconds` | gauge | | Unix time of the last failed caption |
+| `keystone_stt_segments_total` | counter | | Speech segments transcribed |
+| `keystone_stt_empty_total` | counter | | Speech jobs that found no speech |
+| `keystone_lpr_total` | counter | `stage` (`events`, `plates`, `uploads`) | AI Key license plate work |
+| `keystone_faces_events_scanned_total` | counter | | Events scanned for faces |
+| `keystone_faces_matched_total` | counter | | Faces matched to a known person |
+| `keystone_faces_gallery_people` | gauge | | People in the face gallery |
+| `keystone_feature_enabled` | gauge | `feature` | `1` when a feature is enabled in config |
+| `keystone_feature_ready` | gauge | `feature` | `1` when a feature is loaded and ready |
+| `keystone_inference_runs_total` | counter | `model`, `provider` | Local model inference runs, by model and execution provider |
+| `keystone_inference_failures_total` | counter | `model`, `provider` | Local model inference failures |
+| `keystone_inference_fell_back` | gauge | `model` | `1` when a model fell back from its requested execution provider |
+
+The `feature` label is one of `vision`, `faces`, `stt`, `lpr`, `enhance` or `embeddings`. `keystone_jobs_total` counts all jobs; the retroactive, speech-to-text and enhancement families are subsets of it.
+
+## Webhooks and MQTT [#webhooks-and-mqtt]
+
+Keystone maps descriptions to Protect's built-in tags (`tesla`, `ups`, `dog`, `backpack`, `red`, …) so Protect's own filters and automations work without any integration. To act on descriptions outside Protect, Keystone can also send them to an HTTP webhook, an MQTT broker, or both, for example to Home Assistant or ntfy. Both are optional and off until you set a URL or broker.
+
+```yaml title="config.yaml"
+notifier:
+  webhook_url: ""                   # Optional HTTP webhook receiving rich JSON captions + tags
+  mqtt_host: ""                     # Optional MQTT broker (requires `pip install -e ".[mqtt]"`)
+  mqtt_port: 1883
+  mqtt_topic_prefix: keystone
+```
+
+| Setting | Environment variable | Default | What it does |
+| --- | --- | --- | --- |
+| `notifier.webhook_url` | `KEYSTONE_WEBHOOK_URL` | empty | URL that receives each notification as an HTTP `POST` |
+| `notifier.webhook_headers` | | `{}` | Extra HTTP headers for the webhook, as a YAML mapping (for example an auth header) |
+| `notifier.mqtt_host` | `KEYSTONE_MQTT_HOST` | empty | MQTT broker host |
+| `notifier.mqtt_port` | `KEYSTONE_MQTT_PORT` | `1883` | MQTT broker port |
+| `notifier.mqtt_username` | `KEYSTONE_MQTT_USERNAME` | empty | Optional MQTT username |
+| `notifier.mqtt_password` | `KEYSTONE_MQTT_PASSWORD` | empty | Optional MQTT password |
+| `notifier.mqtt_topic_prefix` | `KEYSTONE_MQTT_TOPIC_PREFIX` | `keystone` | Prefix for the MQTT topic |
+
+- **Home Assistant app:** these settings aren't on the **Configuration** tab. Put them in `/data/config.yaml`; Keystone reads them from there and preserves them across restarts and updates.
+- **MQTT support:** MQTT needs the optional `aiomqtt` package. The Docker images, the Linux installer and the Homebrew formula include it. For a manual Python install, run `pip install -e ".[mqtt]"`. Without it, Keystone logs `MQTT configured but aiomqtt is not installed` and skips MQTT.
+
+See [`notifier`](/docs/reference/configuration/core/#notifier) in the configuration reference.
+
+### When Keystone sends a notification [#when]
+
+Keystone sends one notification for each video event Protect asks the AI Key to process, after it has indexed and captioned the event. These are the same entries that appear as captions in the dashboard's Activity feed. Without a vision model, or when a caption is skipped for that camera or object type, `description` can be empty while `tags` and `identities` are still sent. Backfill, on-demand summaries, speech transcripts and image-only events don't send notifications.
+
+### Payload [#payload]
+
+Webhooks and MQTT messages share these JSON fields. Webhooks can also include a `thumbnail`.
+
+```json
+{
+  "source": "keystone",
+  "timestamp": 1765200000000,
+  "eventTimestampMs": 1765199940000,
+  "cameraId": "<Protect camera ID>",
+  "cameraName": "Front Door",
+  "eventId": "<Protect event ID>",
+  "description": "Alex walks up to the front door carrying a cardboard box.",
+  "tags": ["person", "package"],
+  "attributes": {"clothing": "blue jacket", "carrier": "UPS"},
+  "identities": [{"name": "Alex", "source": "face", "similarity": 0.71, "margin": 0.2, "faces": 1}],
+  "people": ["Alex"]
+}
+```
+
+| Field | Contents |
+| --- | --- |
+| `source` | Always `keystone` |
+| `timestamp` | When Keystone created the notification after processing, in Unix epoch milliseconds |
+| `eventTimestampMs` | When the event started according to Protect, in Unix epoch milliseconds. Falls back to `timestamp` when Protect doesn't supply a start time. |
+| `cameraId` | Protect's camera ID, the same key `cameras:` entries in `config.yaml` use |
+| `cameraName` | The camera's display name: its `name` in `config.yaml` if set, otherwise its name in Protect, or the camera ID if neither is known |
+| `eventId` | Protect's event ID |
+| `description` | The event description from the vision model; can be empty |
+| `tags` | The Protect tags Keystone attached to the event |
+| `attributes` | Details the vision model reported, when present: `vehicle_color`, `vehicle_make`, `vehicle_type`, `clothing`, `accessories`, `carrier`. Empty keys are omitted. |
+| `identities` | Verified identities (see below); empty when nobody was recognized |
+| `people` | Just the names from `identities`, as a list of strings |
+| `perception` | The structured perception result for a captioned event (see below). Omitted when the caption was skipped. |
+| `thumbnail` | Optional JPEG data URL (`data:image/jpeg;base64,...`) from the middle of the selected event frames. Only webhooks include it. Keystone omits the image if it cannot encode it within 32 KiB or if adding it would make the JSON body exceed 56 KiB. |
+
+Each entry in `identities` has a `name` and a `source`: `face` (Keystone's [face recognition](/docs/features/face-recognition/)), `protect` (a name Protect supplied), `lpr` (a vehicle matched by [license plate](/docs/features/license-plates/)) or `propagated` (carried over from a recent sighting on another camera). Depending on the source, it can also include `kind` (`vehicle` for plate matches), `plate`, `similarity`, `margin` and `faces` (face matches), `fromCamera` and `secondsAgo` (propagated names), and `viaClass` (the companion object that linked a propagated identity, such as `vehicle`).
+
+#### Structured perception [#perception]
+
+`perception` describes the event in a fixed schema, so consumers don't have to parse the caption. It is a `keystone-perception` `PerceptionResult` with `schema_version` `"1"`, and the same object is saved with the event in the Activity history:
+
+```json
+"perception": {
+  "schema_version": "1",
+  "engine_version": "keystone-perception/0.1.0",
+  "scene_empty": false,
+  "rejection_reason": null,
+  "evidence_frame_id": "1765199941200",
+  "headline": "A fox crosses the driveway",
+  "caption": "A fox crosses the driveway from left to right.",
+  "subjects": ["animal"],
+  "primary_subject": {"kind": "animal", "entity": "fox", "attributes": [], "count": "one", "confidence": "high"},
+  "animal": {"species": "fox", "evidence": "clear", "basis": null, "clip_species": "fox", "is_predator": true},
+  "vehicle": null,
+  "tags": ["fox", "animal"],
+  "detections": [{"label": "animal", "x1": 0.12, "y1": 0.55, "x2": 0.18, "y2": 0.61, "confidence": 0.82, "track_id": 4}],
+  "timings_ms": {"vision": 2140, "total": 5310}
+}
+```
+
+`caption` and `tags` match `description` and `tags`. `headline` is the caption when it has eight words or fewer, otherwise its first short clause or first eight words. `evidence_frame_id` is the timestamp (Unix epoch milliseconds) of the frame Keystone zoomed into, or of the middle captioned frame. `detections` are Protect's boxes at the captioned frames, in 0–1 image coordinates. `animal` and `vehicle` are `null` when the event has no animal or vehicle; `vehicle.direction` is set only when a single tracked vehicle moved steadily across the screen.
+
+### Webhook [#webhook]
+
+Keystone sends an HTTP `POST` with the JSON body to `webhook_url`, with a `User-Agent` of `keystone/<version>` plus any `webhook_headers`. Each request has a 10-second timeout. A response of `300` or higher is logged as `Webhook returned HTTP <status>`, and connection errors are logged as `Webhook notification failed`. Keystone does not retry failed notifications.
+
+```yaml title="config.yaml"
+notifier:
+  webhook_url: http://192.0.2.20:8123/api/webhook/keystone-events
+  webhook_headers:
+    X-Custom-Header: example
+```
+
+### MQTT [#mqtt]
+
+Keystone publishes the JSON payload to `<mqtt_topic_prefix>/events/<cameraId>`, for example `keystone/events/<camera ID>`, without the retain flag. Subscribe to `keystone/events/#` to receive every camera. Failures are logged as `MQTT notification failed`.
+
+```yaml title="config.yaml"
+notifier:
+  mqtt_host: 192.0.2.30
+  mqtt_port: 1883
+  mqtt_username: keystone
+  mqtt_password: change-me
+  mqtt_topic_prefix: keystone
+```

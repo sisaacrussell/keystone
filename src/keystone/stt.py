@@ -48,6 +48,8 @@ from .ort_runtime import (
     OPENVINO_EP,
     create_onnx_session,
     normalize_accel_provider,
+    openvino_targets_gpu,
+    probe_openvino_devices,
     session_provider_label,
 )
 
@@ -503,13 +505,17 @@ def _activity_threshold(rms: np.ndarray) -> float:
     return SILENCE_RMS
 
 
+def _highpass_audio(audio: np.ndarray) -> np.ndarray:
+    centered = audio - np.float32(audio.mean(dtype=np.float64))
+    delta = np.diff(centered, prepend=centered[:1])
+    return np.convolve(delta, _HP_DECAY, mode="full")[: audio.size]
+
+
 def _prepare_audio_with_threshold(audio: np.ndarray) -> tuple[np.ndarray, int, float]:
     """Remove DC/rumble, trim quiet ends above ambient noise floor, and return offset + gate."""
     if not audio.size:
         return audio, 0, SILENCE_RMS
-    centered = audio - np.float32(audio.mean(dtype=np.float64))
-    delta = np.diff(centered, prepend=centered[:1])
-    filtered = np.convolve(delta, _HP_DECAY, mode="full")[: audio.size]
+    filtered = _highpass_audio(audio)
     rms = _frame_rms(filtered)
     threshold = _activity_threshold(rms)
     active = np.flatnonzero(rms >= threshold)
@@ -524,6 +530,42 @@ def _prepare_audio(audio: np.ndarray) -> tuple[np.ndarray, int]:
     """Remove DC and rumble, trim quiet ends, and return the original clip offset in samples."""
     trimmed, start, _ = _prepare_audio_with_threshold(audio)
     return trimmed, start
+
+
+def _voiced_windows(audio: np.ndarray, window_seconds: float) -> list[tuple[int, int]]:
+    """Find quiet cuts and return padded voiced ranges in the original clip."""
+    if not audio.size:
+        return []
+    rms = _frame_rms(_highpass_audio(audio))
+    active = np.flatnonzero(rms >= _activity_threshold(rms))
+    if not active.size:
+        return []
+
+    pad = math.ceil(_TRIM_PAD / _RMS_FRAME)
+    start = max(0, int(active[0]) - pad)
+    end = min(rms.size, int(active[-1]) + 1 + pad)
+    one_second = SAMPLE_RATE // _RMS_FRAME
+    window = round(window_seconds * one_second)
+    ranges = []
+    while start < end:
+        cut = end
+        nominal = start + window
+        if nominal <= end - one_second:
+            lo = max(start + one_second, nominal - one_second)
+            hi = min(end - one_second, nominal + one_second)
+            nearby = rms[lo : hi + 1]
+            quietest = np.flatnonzero(nearby == nearby.min()) + lo
+            cut = int(quietest[np.abs(quietest - nominal).argmin()])
+        first, after_last = np.searchsorted(active, [start, cut])
+        if first < after_last:
+            voiced_start = int(active[first]) * _RMS_FRAME
+            voiced_end = (int(active[after_last - 1]) + 1) * _RMS_FRAME
+            ranges.append((
+                max(start * _RMS_FRAME, voiced_start - _TRIM_PAD),
+                min(audio.size, cut * _RMS_FRAME, voiced_end + _TRIM_PAD),
+            ))
+        start = cut
+    return ranges
 
 
 def _normalize_window(window: np.ndarray) -> np.ndarray:
@@ -688,7 +730,9 @@ class WhisperOnnxTranscriber:
         ):
             import onnxruntime as ort
 
-            if OPENVINO_EP in ort.get_available_providers():
+            devices = probe_openvino_devices() if OPENVINO_EP in ort.get_available_providers() else ()
+            # Without a GPU, the encoder runs on CPU whatever its quantization (#235).
+            if devices is None or any(openvino_targets_gpu(device_id) for device_id, _ in devices):
                 LOG.warning(
                     "Whisper %s int8 encoder is running on CPU. OpenVINO GPU can reject "
                     "dynamic integer graphs during session initialization. For GPU inference "
@@ -1030,13 +1074,14 @@ class WhisperOnnxTranscriber:
 
 
 class OpenAICompatibleTranscriber:
-    """POST /v1/audio/transcriptions (verbose_json segments) to an OpenAI-compatible server."""
+    """Transcribe with native timestamps or approximate ones derived from voiced windows."""
 
     name = "openai"
 
     def __init__(self, config: SttConfig) -> None:
         self.config = config
         self._session: aiohttp.ClientSession | None = None
+        self._window_slots = asyncio.Semaphore(4)
         self.last_error: str | None = None
         self.transcriptions = 0
         self.last_elapsed_ms = 0
@@ -1061,6 +1106,7 @@ class OpenAICompatibleTranscriber:
             "backend": self.name,
             "model": self.config.model,
             "baseUrl": self.config.base_url,
+            "windowSeconds": self.config.window_seconds,
             "ready": bool(self.config.base_url),
             "lastError": self.last_error,
             "transcriptions": self.transcriptions,
@@ -1080,34 +1126,81 @@ class OpenAICompatibleTranscriber:
         audio = np.asarray(audio, dtype=np.float32)[:max_samples]
         if audio.size == 0:
             return []
+        started = time.monotonic()
+        try:
+            if self.config.window_seconds > 0:
+                segments = await self._transcribe_windows(audio)
+            else:
+                data = await self._request_transcription(audio, windowed=False)
+                segments = parse_openai_segments(data, audio.size / SAMPLE_RATE)
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            raise
+        self.transcriptions += 1
+        self.last_elapsed_ms = int((time.monotonic() - started) * 1000)
+        self.total_elapsed_ms += self.last_elapsed_ms
+        return segments
+
+    async def _transcribe_windows(self, audio: np.ndarray) -> list[SttSegment]:
+        async def transcribe_window(start: int, end: int) -> SttSegment | None:
+            async with self._window_slots:
+                data = await self._request_transcription(audio[start:end], windowed=True)
+            text = data.get("text") if isinstance(data, dict) else None
+            if (
+                not isinstance(text, str)
+                or _hallucinated_text(text, False)
+                or _compression_ratio(text) > COMPRESSION_RATIO_THRESHOLD
+            ):
+                return None
+            return SttSegment(round(start * 1000 / SAMPLE_RATE), round(end * 1000 / SAMPLE_RATE), text)
+
+        tasks = [
+            asyncio.create_task(transcribe_window(start, end))
+            for start, end in _voiced_windows(audio, self.config.window_seconds)
+        ]
+        try:
+            results = await asyncio.gather(*tasks)
+        except (Exception, asyncio.CancelledError):
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return [segment for segment in results if segment is not None]
+
+    async def _request_transcription(self, audio: np.ndarray, *, windowed: bool) -> Any:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=float(self.config.timeout_seconds))
             )
         form = aiohttp.FormData()
         form.add_field("file", audio_to_wav_bytes(audio), filename="audio.wav", content_type="audio/wav")
-        form.add_field("model", self.config.model or "whisper-1")
-        form.add_field("response_format", "verbose_json")
-        form.add_field("timestamp_granularities[]", "segment")
+        model = self.config.model or "whisper-1"
+        form.add_field("model", model)
+        form.add_field("response_format", "json" if windowed else "verbose_json")
+        if not windowed:
+            form.add_field("timestamp_granularities[]", "segment")
         language = (self.config.language or "").strip().lower()
         if language and language != "auto":
-            form.add_field("language", language)
+            # OpenAI's gpt-transcribe takes a list of language hints; other models reject that field.
+            field = "languages[]" if model.lower().startswith("gpt-transcribe") else "language"
+            form.add_field(field, language)
         headers = {"Authorization": f"Bearer {self.config.api_key}"} if self.config.api_key else {}
-        started = time.monotonic()
-        try:
-            async with self._session.post(self.endpoint, data=form, headers=headers) as resp:
-                text = await resp.text()
-                if resp.status != 200:
-                    raise RuntimeError(f"STT server HTTP {resp.status}: {text[:200]}")
-            data = json.loads(text)
-        except Exception as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"
-            raise
+        async with self._session.post(self.endpoint, data=form, headers=headers) as resp:
+            text = await resp.text()
+            if resp.status != 200:
+                error = f"STT server HTTP {resp.status}: {text[:200]}"
+                detail = text.lower()
+                if not windowed and resp.status == 400 and (
+                    model.lower().startswith("gpt-")
+                    or "response_format" in detail
+                    or "timestamp" in detail
+                ):
+                    error += "; GPT transcription models return no timestamps: set stt.window_seconds (e.g. 5)"
+                raise RuntimeError(error)
+        data = json.loads(text)
+        # Cleared per request: a clip with no voiced windows sends none, so it keeps the last error.
         self.last_error = None
-        self.transcriptions += 1
-        self.last_elapsed_ms = int((time.monotonic() - started) * 1000)
-        self.total_elapsed_ms += self.last_elapsed_ms
-        return parse_openai_segments(data, audio.size / SAMPLE_RATE)
+        return data
 
 
 def _optional_float(value: Any) -> float | None:

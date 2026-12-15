@@ -1,0 +1,125 @@
+---
+title: NVIDIA GPUs (CUDA)
+description: Run Keystone's detector, CLIP, face, plate, face enhancement and Whisper models on an NVIDIA GPU with CUDA, in Docker or a native install.
+---
+
+The CUDA build can run these models on an NVIDIA GPU:
+
+- the AI Port YOLOX detector
+- the CLIP image and text encoders
+- the face detector and recognizer
+- the plate detector and OCR
+- the GFPGAN face enhancer
+- optionally, the local Whisper encoder (see [Whisper on CUDA](#whisper))
+
+It was tested on a DGX Spark (Linux ARM64) and on an RTX 3070 (Linux x86-64) with the default FP32 CLIP models.
+
+## Requirements [#requirements]
+
+- A Turing or newer NVIDIA GPU (compute capability 7.5 or higher), such as a GTX 16 or RTX 20 series card or later. [CUDA 13.0 removed support](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/index.html) for Maxwell, Pascal and Volta GPUs (for example GTX 10 series, Quadro P series and Tesla V100), so the CUDA build can't use them, even with a driver that installs and loads.
+- A CUDA 13.0-compatible NVIDIA driver.
+- For Docker: Docker Compose 2.30 or newer and the [NVIDIA Container Toolkit configured for Docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker).
+
+CUDA needs an explicit `acceleration.provider: cuda` (or `KEYSTONE_ACCEL_PROVIDER=cuda`). With `provider: auto`, every model stays on the CPU.
+
+## Pascal builds for this fork [#pascal]
+
+The stock `cuda` target uses CUDA 13. For a Pascal GPU, build the fork's separate `cuda12` target on Linux amd64.
+Use a CUDA 12.8-compatible host driver and the NVIDIA Container Toolkit. From the fork checkout, choose one image.
+
+```bash
+# Standard image
+docker build --target cuda12 -t keystone:cuda12 .
+# All-in-one image with PostgreSQL
+docker build -f docker/Dockerfile.aio --target cuda12 -t keystone-aio:cuda12 .
+```
+
+Select the local image and set `KEYSTONE_ACCEL_PROVIDER=cuda`. The fork's pull request checks load both images locally on the runner.
+They check library loading and dependencies. They do not publish images or test inference on a physical GPU.
+
+## Docker Compose [#docker-compose]
+
+On a Linux amd64 host, run these commands in your Keystone Compose directory to pull the prebuilt CUDA image:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/seeARMS/keystone/main/docker-compose.cuda.yml
+docker compose -f docker-compose.yml -f docker-compose.cuda.yml up -d
+```
+
+- In a repository checkout, use the included override after running `python3 scripts/setup-compose.py`.
+- Keep both `-f` options on later Compose commands, including image updates.
+- The override pulls `ghcr.io/seearms/keystone:${KEYSTONE_IMAGE_TAG:-latest}-cuda`, exposes the GPU, and sets `KEYSTONE_ACCEL_PROVIDER=cuda`.
+- Set `KEYSTONE_IMAGE_TAG=edge` in `.env` to pull `:edge-cuda` before the next versioned release is tagged.
+
+### Linux ARM64 and local builds [#arm64]
+
+On Linux ARM64 (or for a local build), build the `cuda` target locally and point `image:` in `docker-compose.cuda.yml` at `keystone-cuda:local`:
+
+```bash
+docker build --target cuda -t keystone-cuda:local .
+```
+
+### All-in-one image [#all-in-one]
+
+Prebuilt `keystone-aio:latest-cuda` images are also published for amd64. Run them with `--gpus all` and `KEYSTONE_ACCEL_PROVIDER=cuda`.
+
+### Unraid [#unraid]
+
+On Unraid, install the **Nvidia-Driver** plugin, use the `ghcr.io/seearms/keystone-aio:latest-cuda` image, add `--runtime=nvidia` to **Extra Parameters** and set **Acceleration provider** to `cuda`. See [GPU acceleration on Unraid](/docs/install/unraid/#gpu-acceleration) for the full steps.
+
+## Native installs [#native-installs]
+
+For native CUDA installs and upgrades, use the installer from `main`. It selects the newest Keystone release by default.
+
+- On Linux x86-64 or ARM64, set `KEYSTONE_ACCEL=cuda` to install the same pinned CUDA packages as the Docker images.
+- This requires a CUDA 13.0-compatible NVIDIA driver and GPU access for the `keystone` service user.
+- The installer sets the service's library path and selects CUDA in new configurations.
+- When switching an existing installation, set `provider: cuda` under `acceleration` in `/etc/keystone/config.yaml` and restart the service.
+
+See [GPU acceleration](/docs/install/proxmox-linux/#gpu-acceleration) for the installer options and the [current native installer](https://github.com/seeARMS/keystone/blob/main/scripts/install.sh).
+
+Other native installations with a compatible ONNX Runtime GPU wheel and libraries can select `acceleration.provider: cuda` in `config.yaml`:
+
+```yaml title="config.yaml"
+acceleration:
+  provider: cuda
+```
+
+## Fallback and status [#fallback]
+
+Keystone retries on CPU if CUDA initialization or inference fails, including non-finite outputs.
+
+The dashboard shows the active provider for each loaded model. The text encoder can show **Unloaded** until its first search.
+
+## Whisper on CUDA [#whisper]
+
+For local Whisper, opt in with `stt.cuda_encoder: true` and `stt.quantization: fp32` together with `acceleration.provider: cuda`:
+
+<Tabs items={['config.yaml', 'Environment']}>
+<Tab value="config.yaml">
+
+```yaml title="config.yaml"
+acceleration:
+  provider: cuda
+stt:
+  cuda_encoder: true
+  quantization: fp32
+```
+
+</Tab>
+<Tab value="Environment">
+
+```dotenv title=".env"
+KEYSTONE_STT_CUDA_ENCODER=true
+KEYSTONE_STT_QUANTIZATION=fp32
+KEYSTONE_ACCEL_PROVIDER=cuda
+```
+
+</Tab>
+</Tabs>
+
+- FP32 needs more RAM and a larger download: about 278 MiB for the Whisper base ONNX weights versus 75 MiB for INT8.
+- The FP32 encoder uses the same CPU fallback as other CUDA models.
+- The decoder runs on CPU.
+
+See [Speech to text](/docs/features/speech-and-audio/#speech-to-text) for the other Whisper settings.

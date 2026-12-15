@@ -1,0 +1,108 @@
+---
+title: Overview
+searchTitle: Keystone Docs — Virtual AI Key and AI Port for UniFi Protect
+description: Keystone is a free virtual AI Key and AI Port for UniFi Protect. Open models on your own computer add search, descriptions, faces, plates and more.
+icon: BookOpen
+---
+
+UniFi Protect's best AI features — plain-English search, detailed event descriptions, face and license plate recognition, and smart detections on third-party cameras — normally require Ubiquiti's AI Key ($799) and AI Port ($199 for up to three HD cameras). **Keystone** is free, open-source software that takes their place on a computer you already own.
+
+Protect adopts Keystone in **UniFi Protect → UniFi Devices** as a virtual AI Key (and optionally a virtual AI Port), just like real Ubiquiti hardware. No database hacks, no patched Protect files, and no cloud subscriptions.
+
+<div id="get-started" />
+
+<Cards>
+  <Card icon="Download" title="Install Keystone" href="/docs/install/" description="Pick Home Assistant OS, Docker Compose, Proxmox, Debian/Ubuntu, Unraid, macOS or manual Python." />
+  <Card icon="Camera" title="Supported cameras" href="/docs/cameras/" description="What UniFi G3–G6 and third-party ONVIF or Nest cameras get from Keystone." />
+  <Card icon="CheckCircle2" title="After adopting in Protect" href="/docs/after-adoption/" description="Adopt the AI Key and turn on each feature in Keystone and Protect." />
+  <Card icon="LifeBuoy" title="Troubleshooting" href="/docs/troubleshooting/" description="Fix Find Anything, Protect 7.4 toggles, VLANs, port 443 and GPU issues." />
+</Cards>
+
+<DocImage
+  src="/docs/images/protect-devices.webp"
+  alt="UniFi Protect showing Keystone adopted as a virtual AI Key and AI Port"
+  width={2560}
+  height={861}
+  priority
+  caption="UniFi Protect showing Keystone adopted as a virtual AI Key and virtual AI Port."
+/>
+
+## Works with UniFi and third-party cameras [#cameras]
+
+UniFi cameras with smart detections (G4 and newer) get plain-English search and event descriptions, and G4/G5 cameras also get face and license plate recognition. Third-party ONVIF cameras (Reolink, Amcrest, or Nest through Scrypted) and older UniFi cameras without smart detections pair with the optional virtual AI Port to get all of that plus Protect's smart detections. [Supported cameras](/docs/cameras/) has the details for each camera family.
+
+<Callout title="Unofficial community project">
+
+Keystone is not affiliated with or endorsed by Ubiquiti Inc. No vendor firmware, proprietary binaries, or vendor model weights are included. Tested on **UniFi Protect 7.3.74, 7.4.112, and 7.4.114**. Built by [Colin Armstrong](https://armstr.ng) (seeARMS on GitHub).
+
+</Callout>
+
+## What you get [#what-you-get]
+
+These defaults describe the sample `config.yaml`. The guided installers prompt for feature choices, and the [Home Assistant OS app](/docs/install/home-assistant/) has its own defaults. [After adopting in Protect](/docs/after-adoption/#feature-defaults) lists every default with the setting that turns it on in Keystone and in Protect.
+
+- **[Plain-English and photo search (Find Anything)](/docs/features/find-anything/)**: *on by default*.
+  Type *"red Tesla today"* or *"person with a backpack last hour"*, or upload a reference photo, right in Protect's native search bar. Works locally on CPU with no extra setup.
+
+- **[Event descriptions](/docs/features/event-descriptions/)**: *needs a vision model (Ollama or API)*.
+  Turn vague *"Vehicle detected"* alerts into sentences like *"White sedan driving past on the driveway"* or *"UPS driver carrying a cardboard box to the front porch."* Keystone checks multiple moments in each clip so passing cars aren't called parked, shares recent context across cameras, and supports one-click summaries on any event.
+
+- **[Smart detections on third-party cameras (virtual AI Port)](/docs/features/third-party-cameras/)**: *off by default*.
+  Pair up to **10 HD** ONVIF cameras (Reolink, Amcrest, or Nest via Scrypted) to get native person, vehicle, animal, package, and audio detections, plus custom zones, line crossing, and loitering, all inside Protect.
+
+- **[Face recognition and Enhance Face](/docs/features/face-recognition/)**: *off by default*.
+  Recognize people on G4, G5, and paired third-party cameras directly in Protect's **Faces**, optionally use household names in captions (*"Alex walks up to the front door"*), and sharpen blurry face crops with **Enhance Face**. Unknown people stay unnamed.
+
+- **[License plate recognition](/docs/features/license-plates/)**: *off by default*.
+  Read plates locally on G4, G5, and paired third-party cameras and file them under Protect's **Known Vehicles**. Optionally map plates in `config.yaml` so captions say *"Alice's sedan pulls into the driveway."*
+
+- **[Speech transcripts and smart audio](/docs/features/speech-and-audio/)**: *off by default*.
+  Transcribe what was said on audio-capable cameras into Protect's event timeline (speech-to-text, *not* spoken narration of descriptions). Paired third-party cameras also support all 9 Protect Smart Audio alarms (speech, barking, baby crying, smoke/CO alarms, sirens, burglar/car alarms, car horns, and glass break).
+
+- **[Native Protect filters, alarms and Home Assistant](/docs/features/dashboard-and-integrations/)**.
+  Descriptions automatically map to Protect's built-in tags (`tesla`, `ups`, `dog`, `backpack`, `red`, …) so Protect filters and automations work out of the box. Optional webhooks and MQTT send descriptions to Home Assistant or ntfy.
+
+Keystone also runs a local status dashboard: overall health, service cards, paired cameras and the activity feed. Try it with sample data in the [dashboard demo](https://keystone.armstr.ng/demo/).
+
+<ThemeImage
+  light="/docs/images/dashboard-light.webp"
+  dark="/docs/images/dashboard-dark.webp"
+  alt="Keystone's local status dashboard: overall health, service cards, paired cameras and the activity feed"
+  width={2000}
+  height={1344}
+  caption="Keystone's local status dashboard (port 8088) adapts to light and dark mode."
+/>
+
+## AI Key or AI Port? [#ai-key-or-ai-port]
+
+Ubiquiti sells two AI add-ons for Protect, and they do different jobs. Keystone plays both parts.
+
+| | AI Key | AI Port |
+| --- | --- | --- |
+| What it adds | Search, descriptions, transcripts, faces and plates on G4, G5 and Doorbell Lite, Enhance Face | Smart detections, such as people and vehicles, on cameras without them |
+| Which cameras | Every camera in Protect | The cameras you pair with it |
+| Ubiquiti's US price | $799 (plugs into your network with PoE++) | $199 each |
+| Ubiquiti's capacity | Up to 1,800 smart detection events an hour | Up to three HD cameras |
+| Keystone | Free, on a computer you already have | Free, up to 10 cameras at 1080p per virtual AI Port (about 3 at 2K, or 2 at 4K) |
+
+- **Your cameras are all UniFi G4 or newer, and you want search and descriptions:** you need an AI Key. These cameras detect people and vehicles themselves, so they don't need an AI Port.
+- **You have third-party ONVIF cameras, such as Reolink or Amcrest, or older UniFi cameras:** you need an AI Port, so Protect can detect people and vehicles on them and alert you. Add an AI Key to search them and describe their events. With Ubiquiti's hardware, that is one AI Port for every three HD cameras: search and descriptions on six HD third-party cameras take an AI Key and two AI Ports, $1,197 at US prices.
+- **You want face or license plate recognition on G4, G5 or Doorbell Lite cameras:** you need an AI Key, through Protect's **Legacy Camera Enhancement**.
+
+[Supported cameras](/docs/cameras/#ai-key-or-ai-port) shows which device handles detections, search, faces, plates and packages on each kind of camera.
+
+Protect limits every AI Port, Ubiquiti's and Keystone's, to cameras whose main stream is at most 3840 × 2160. What's different with Keystone:
+
+- **You supply the computer.** Search and third-party camera detections run on the CPU in about 4 GiB of RAM. See [Hardware sizing](/docs/hardware/sizing/).
+- **Descriptions need a vision model.** Run one with Ollama on a computer with a GPU, use the built-in OpenVINO model on an Intel machine, or use a hosted API. With a discrete GPU, a description takes 2–5 seconds.
+- **Face groups start separate.** Faces Keystone recognizes start in their own groups in Protect, apart from G6 cameras' built-in ones. Merge the same person once in **Protect → Faces**.
+- **It's a community project.** Ubiquiti doesn't make or support Keystone. It speaks Protect's own device protocols, so a Protect release that changes them may need a Keystone update.
+
+The [AI Key vs AI Port guide](https://keystone.armstr.ng/ai-key-vs-ai-port/) has the long version.
+
+## Next steps [#next-steps]
+
+<Cards>
+  <Card icon="Cpu" title="Hardware sizing" href="/docs/hardware/sizing/" description="How much RAM, CPU and GPU each feature needs, plus 2–4 GB host tuning." />
+  <Card icon="Network" title="Ports & VLANs" href="/docs/networking/ports-and-vlans/" description="Required ports, cross-VLAN adoption, UDM trusted peers and IPS rules." />
+</Cards>

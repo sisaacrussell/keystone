@@ -1,0 +1,131 @@
+---
+title: Russian search
+description: Search UniFi Protect with Find Anything in Russian, offline. Setup, example queries, Russian dates, clock times, registration plates and troubleshooting.
+---
+
+English is the default. To enable offline Russian [Find Anything](/docs/features/find-anything/) search, add this to `config.yaml` and restart Keystone.
+
+```yaml title="config.yaml"
+search:
+  language: ru
+  translation:
+    enabled: true
+    backend: dictionary
+```
+
+Keystone parses time expressions in the controller's timezone and translates the visual terms before they reach CLIP. The existing CLIP model, Protect RAM tags, and search response are reused. Existing events are searchable with their current embeddings.
+
+## Example queries [#examples]
+
+| Example | What Keystone searches for |
+| --- | --- |
+| `красная машина вчера` | Red car, during yesterday in the controller's timezone |
+| `человек в синей куртке сегодня утром` | Person wearing a blue jacket, today between 05:00 and 12:00 |
+| `курьер с коробкой у двери` | Delivery person with a box at the door |
+| `собака во дворе ночью` | Dog in the yard, during the most recent overnight period (18:00–06:00), capped at the current time |
+| `белый фургон за последние 2 часа` | White van, during the previous two elapsed hours |
+| `мужчина без шапки вчера с 14:00 до 16:00` | Man without hat, yesterday between 14:00 and 16:00 |
+| `кошка 03.12.2026`, `кошка 3 декабря 2026 года` | Cat on 3 December 2026 |
+| `женщина с сумкой на крыльце` | Woman with a bag on the porch |
+| `белая Тойота на прошлой неделе` | White Toyota, Monday through Sunday of the previous calendar week |
+| `собака в 3 часа дня`, `собака в 8 вечера` | Dog within five minutes of 15:00 or 20:00 today |
+| `собака с 2 по 5 марта`, `собака со вчерашнего дня` | Dog from 2 March through 5 March, or from the start of yesterday until now |
+
+## Vocabulary [#vocabulary]
+
+Russian puts adjectives before the noun, as in English, so the dictionary keeps the word order. It translates explicit inflected forms across the nominative, accusative, genitive, instrumental and prepositional cases (`красный`, `красная`, `красное`, `красные`, `красного`, `красной`, `красную`, `красным`, `красными`, `красных`, `красном`), along with colour compounds such as `тёмно-синий` and `светло-серый`. Both `ё` and `е` spellings are accepted everywhere (`чёрный`/`черный`, `жёлтый`/`желтый`, `ёж`/`еж`, `пёс`/`пес`, `ребёнок`/`ребенок`, `днём`/`днем`).
+
+Prepositional clothing and possession phrases map to CLIP-friendly English: `человек в красной куртке` becomes `person wearing a red jacket`, `женщина с сумкой` becomes `woman with a bag`, and `мужчина без шапки` becomes `man without hat`.
+
+The vocabulary covers:
+
+- **People:** `человек`, `люди`, `мужчина`, `женщина`, `ребёнок`/`дети`, `мальчик`, `девочка`, `курьер`, `доставщик`, `почтальон`, `полицейский`, `сосед`/`соседка`, `гость`, `охранник` and `строитель`, the question words `кто` and `кто-нибудь`, and numeral counts such as `два человека`, `несколько человек`, `много людей`, `двое мужчин` and `трое детей`.
+- **Vehicles:** `машина`/`автомобиль`/`авто`/`тачка`, `легковушка`, `грузовик`, `фура`, `фургон`, `микроавтобус`, `газель`, `пикап`, `внедорожник`/`джип`, `автобус`, `мотоцикл`, `мопед`, `скутер`, `велосипед`/`велик`, `самокат`, `такси`, `полицейская машина`, `скорая`, `пожарная машина`, `мусоровоз`, `эвакуатор`, `трактор`, `снегоуборщик`/`снегоуборочная машина`, `квадроцикл` and `снегоход`.
+- **Animals:** `собака`/`пёс`, `кошка`/`кот`, `птица`, `ворона`, `голубь`, `лиса`, `ёж`, `белка`, `заяц`, `олень`, `лось`, `кабан`, `медведь`, `крыса` and `мышь`.
+- **Objects:** `посылка`, `коробка`, `пакет`, `сумка`, `рюкзак`, `зонт`, `тележка`, `коляска`, `поводок`, `номер`/`госномер`, `доставка` and `еда`/`доставка еды`.
+- **Places:** `дверь`, `калитка`, `ворота`, `забор`, `двор`, `подъезд`, `крыльцо`, `парковка`, `дорога`, `улица`, `гараж`, `сад`, `огород`, `дом`, `окно`, `шлагбаум`, `почтовый ящик`, `крыша`, `балкон`, `тротуар`, `газон`, `теплица`, `сарай`, `баня`, `беседка`, `колодец`, `бассейн` and `качели`.
+- **Actions:** `идёт`, `гуляет`, `стоит`, `бежит`, `играет`, `едет`, `въезжает`/`заезжает`, `выезжает`, `заходит`/`входит`, `выходит`, `приходил`/`пришёл`, `уходит`/`ушёл`, `открывает`/`закрывает`, `копает`, `стучит`, `ждёт`, `перелезает через забор`, `паркуется`, `припаркованный`/`припаркованная`, `несёт`, `звонит в дверь`, `курит`, `лает`, `лежит` and `сидит`.
+- **Clothing:** `куртка`, `пальто`, `шуба`, `пуховик`, `толстовка`, `худи`, `свитер`, `футболка`, `рубашка`, `жилет`, `светоотражающий жилет`, `шапка`, `кепка`, `капюшон`, `шлем`, `каска`, `очки`, `солнцезащитные очки`, `маска`, `перчатки`, `сапоги`, `ботинки`, `кроссовки`, `шорты`, `юбка`, `платье`, `джинсы`, `брюки`/`штаны` and `форма`.
+
+Person attributes include hair (`женщина с длинными волосами` becomes `woman with long hair`, `женщина с длинными светлыми волосами` becomes `woman with long blond hair`), `блондин`/`блондинка`, `лысый`, `бородатый`, `с бородой` and `с усами`.
+
+Common Cyrillic vehicle makes known to Keystone's taxonomy map to their Latin names: `Тойота` → `Toyota`, `Мерседес` → `Mercedes`, `БМВ` → `BMW`, `Ауди` → `Audi`, `Фольксваген` → `Volkswagen`, `Хендай`/`Хёндэ` → `Hyundai`, `Киа` → `Kia`, `Шкода` → `Skoda`, `Рено` → `Renault`, `Тесла` → `Tesla`, `Форд` → `Ford`, `Ниссан` → `Nissan` and `Мазда` → `Mazda`. Local makes outside the shared taxonomy map to their vehicle type: `Лада` → `car`, `Нива` and `УАЗ` → `SUV`, `КамАЗ` → `truck`, and `Газель` → `van`.
+
+Leading command words such as `найди`, `найти`, `покажи`, `показать`, `ищи`, `где` and `когда` are stripped before translation.
+
+## Time expressions [#time-expressions]
+
+Other supported time expressions include `сегодня`, `вчера`, `позавчера`, `сегодня утром`, `рано утром`, `сегодня днём`, `до обеда`, `после обеда`, `в обед` (12:00–14:00), `сегодня вечером`, `поздно вечером`, `ночью`, `этой ночью`, `прошлой ночью`, `в ночь на субботу`, `в ночь с пятницы на субботу` (most recent Friday 18:00 to Saturday 06:00), `на этой неделе`, `на прошлой неделе`, `в выходные`, `в прошлые выходные`, `в этом месяце`, `в прошлом месяце`, `в понедельник`, `в прошлый понедельник`, `в этот четверг`, `с понедельника по среду`, rolling windows with or without `последние` (`за последний час`, `за час`, `за сутки`, `за двое суток`, `за 3 дня`, `за 5 минут`, `за неделю`, `за месяц`, `за последние 2 часа`, `за последние 24 часа`), `3 дня назад`, `три дня назад`, `два часа назад`, `час назад`, `полчаса назад`, `в ноябре` and `3 декабря 2026 года`.
+
+Unbounded recency adverbs (`недавно`, `только что`) are removed from the visual text without imposing a time window.
+
+### Clock times [#clock-times]
+
+Clock times support:
+
+- 24-hour notation: `в 15:30`, `в 15 часов`, `в 15.30`;
+- named times: `в полдень`, `в полночь`, `до полуночи`;
+- 12-hour times with a Russian qualifier: `в 3 часа дня` (15:00), `в 8 вечера` (20:00), `в 3 часа ночи` (03:00), `в 7 утра` (07:00), `в час дня` (13:00), `в 12 ночи` (00:00);
+- ranges: `с 14:00 до 16:00`, `с 14 до 16 часов`, `между 14:00 и 16:00`, `с 7 до 9 вечера`.
+
+Bare hour ranges such as `с 10 до 12`, `от 10 до 12`, `между 10 и 12` and `ночью с 2 до 4` also parse when both bounds are hours `0–24` and the range ends the query or is followed by punctuation or another time expression. Counts and addresses such as `с 2 до 5 человек`, `с 3 до 5 подъезда` and `в 3 подъезде` stay in the visual query.
+
+### Parts of the day [#dayparts]
+
+A named part of the day sets the half of the day of a 12-hour clock in the same query: `вчера вечером в 8 часов` is 20:00 yesterday, `ночью с 11 до 2 часов` is 23:00–02:00, and `ночью с 2 до 4` is 02:00–04:00.
+
+An hour above 12, a leading zero (`08:00`), `полдень` and `полночь` are explicit. So contradictions such as `сегодня утром в 20:00`, `вчера вечером в 08:00`, `сегодня утром в 8 вечера` or `в 15 часов утра` return a query error instead of a wrong window. Two named parts of the day with one clock (`вчера вечером и сегодня утром в 8 часов`) are also rejected.
+
+### Dates and open windows [#dates]
+
+Dates are day first. Keystone reads them with dots (`03.12.2026`, `3.12`), slashes or hyphens (`03/12/2026`, `03-12-2026`), in ISO format (`2026-12-03`), with Russian month names (`3 декабря`, `1-го декабря`, `1-е декабря`, `3 декабря 2026 года`, `в ноябре`), or as a bare ordinal day of the month (`3-го`, `3-го числа`).
+
+Date ranges such as `с 2 по 5 марта`, `с 01.10 по 05.10` and `с 28 декабря по 3 января 2026` include both days. Invalid dates such as `31.02.2026` or `с 31 ноября по 2 декабря` are not searched.
+
+Open windows use `с`/`со`, `начиная с`, `после` and `до`, as in `с утра`, `с обеда`, `со вчерашнего вечера`, `со вчерашнего дня`, `с 1 ноября`, `после 15 ноября`, `до 2 декабря` and `до 02.12`. After `с`, `после` or `до`, a dotted pair such as `до 02.12` is read as a date unless a day context, `часов` or a qualifier makes it a clock time (`вчера до 15.05`, `до 15.05 часов`).
+
+### Elapsed time and daylight saving [#daylight-saving]
+
+Rolling durations and the tolerance around an exact time use elapsed time. Calendar days and overnight periods use the controller's local clock. Daylight-saving transitions are handled as described in [Dutch search](/docs/features/languages/dutch/#daylight-saving).
+
+## Translation and language selection [#translation]
+
+- `dictionary` covers common camera objects, colours, clothing, actions and explicit Russian inflections. It leaves unsupported words in the query and runs locally without additional models.
+  - Keystone preserves quoted text (including `«…»` and `„…“` as well as `"…"`), configured vehicle nicknames, and recognized multiword Russian names such as `Иван Петров` and `Улица Ленина`.
+  - It also preserves Russian registration plates in Cyrillic (`А123ВС77`, `а123вс 777`, `А 123 ВС 77`), Latin lookalikes (`A123BC77`, `A 123 BC 77`) or a mix of both (`А123BC77`, `A 123 ВС 77`).
+  - Title Case camera descriptions such as `Красная Машина`, `Белая Тойота` and `Белая Tesla` are still translated. Quote an unknown name that consists only of known camera words.
+- `none` or `translation.enabled: false` keeps the original visual text while still parsing Russian times when Russian is selected.
+- `ollama` works as described for [Dutch](/docs/features/languages/dutch/#translation), with Russian named as the source language. Proper names, quotes, vehicle nicknames and Russian registration plates are masked before the text is sent to Ollama.
+
+### Automatic language detection [#auto]
+
+`language: auto` treats Cyrillic words as strong evidence for Russian, since none of the other languages use Cyrillic. When two languages read the same amount of a query, one that recognises both the time and the description beats one that only reads one, so queries such as `снеговик 03.12.2026` stay Russian instead of falling to German. Otherwise Dutch is checked first, then German, French and Russian.
+
+Mixed queries such as `red car вчера вечером` select Russian to parse the time expression and leave the English visual text unchanged (`red car`). Latin-only queries never select Russian. Cyrillic text inside quotes, proper names or a registration plate on an English query (`white van А123ВС77`, `white van «Красная Машина»`) doesn't switch the query to Russian either.
+
+For consistently Russian searches, use `language: ru`.
+
+### Negation [#negation]
+
+Keystone checks for common negation words (`без`, `не`, `нет`, `ни`, `никого`, `ничего`, `никогда`, `нигде`, `никакой`) in the source and translation. The dictionary keeps negation in the translated text: `мужчина без шапки` becomes `man without hat`, `нет машины во дворе` becomes `no car in the yard`, and `человек не бежит` becomes `person not running`. Negation scope and exclusion of objects remain limitations of CLIP search.
+
+## Settings [#settings]
+
+The settings and environment variables are the same as for [Dutch search](/docs/features/languages/dutch/#settings); use `ru` as the language code. The [languages overview](/docs/features/languages/) lists them all with their defaults.
+
+## Troubleshooting Russian search [#troubleshooting]
+
+- For Russian terms that stay untranslated, check that translation is enabled and that `language: ru` or `language: auto` selects the Russian parser. Try a simple query such as `красная машина` first. The dictionary covers common camera vocabulary and leaves unfamiliar words in Russian.
+- `в прошлом месяце` runs from the same day and time one calendar month earlier until now, as English `last month` does. For a specific calendar month, write `в ноябре` or `в ноябре 2026 года`.
+- `ночью`, `этой ночью` and `сегодня ночью` use the most recent overnight period (18:00–06:00) capped at the current time, while `прошлой ночью` and `вчера ночью` always select the previous overnight period (18:00 yesterday to 06:00 today).
+  - After 18:00, `ночью` means the night that has just started, so a clock in the small hours (`машина ночью с 2 до 4`, `машина ночью в 3 часа`) is rejected. Write `прошлой ночью с 2 до 4` or `вчера ночью в 3 часа` instead.
+  - With an explicit day (`в понедельник ночью`), `ночью` selects that day's evening and night (18:00–24:00).
+- A query error that mentions a daypart means the clock and the named part of the day disagree, as in `сегодня утром в 20:00` or `вчера вечером в 08:00`. Remove one of the two, or write the clock so that it fits (`вчера вечером в 20:00` or `вчера вечером в 8 часов`).
+- Known gaps:
+  - A time expression in another language than a Russian description (`красная машина yesterday` or `красная машина gisteren`) does not mix two non-English languages. English time words still parse when Russian leaves them untouched, while Dutch, German and French time expressions are not parsed on a Russian query.
+  - Bare single clock hours without minutes, `часов` or a qualifier (`в 8`) are left in the visual text, so house and entrance numbers (`в 3 подъезде`) are not misread as times. Write `в 8 часов` or `в 8 вечера`.
+  - Fractional durations other than `полчаса` and `полдня`, such as `полтора часа назад`, are not parsed.
+  - Spelled-out Russian ordinal dates (`третьего декабря`) are not parsed. Use digits: `3 декабря` or `3-го декабря`.
+  - A Title Case proper name made only of known camera words, such as `Белый Дом`, is translated as a description unless quoted (`«Белый Дом»`).
+  - Without a year, `29 февраля` resolves to the most recent leap day, as in English.
+- If the time window looks wrong, check the Protect controller timezone and try a single explicit expression such as `вчера с 14:00 до 16:00`. Keystone returns one contiguous time window per search.

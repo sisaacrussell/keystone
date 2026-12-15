@@ -15,6 +15,7 @@ def test_intel_image_is_opt_in(dockerfile):
     assert stages == [
         ("python:3.12-slim-trixie", "runtime"),
         ("runtime", "cuda"),
+        ("runtime", "cuda12"),
         ("runtime", "intel"),
         ("runtime", "cpu"),
     ]
@@ -37,8 +38,27 @@ def test_intel_install_script_syntax():
     subprocess.run(["sh", "-n", ROOT / "docker/install-intel.sh"], check=True)
 
 
+def test_intel_install_script_drivers_only_mode():
+    script = ROOT / "docker/install-intel.sh"
+    bad = subprocess.run(["sh", script, "--unknown"], capture_output=True, text=True, check=False)
+    assert bad.returncode == 2
+    assert "--drivers-only" in bad.stderr
+
+    contents = script.read_text(encoding="utf-8")
+    before_branch, sep, docker_tail = contents.partition('if [ "$drivers_only" -eq 1 ]; then\n')
+    assert sep
+    drivers_only_block, exit_sep, remainder = docker_tail.partition("\n    exit 0\nfi\n")
+    assert exit_sep
+    assert "intel-media-va-driver ocl-icd-libopencl1 libva-drm2 libze1" in before_branch
+    assert "apt-get install" in drivers_only_block
+    assert "rm -rf /var/lib/apt/lists/*" not in drivers_only_block
+    assert "pip " not in drivers_only_block
+    assert "rm -rf /var/lib/apt/lists/*" in remainder
+    assert "pip uninstall -y onnxruntime" in remainder
+
+
 @pytest.mark.parametrize("variant", ["intel", "cuda"])
-def test_gpu_workflow_builds_only_amd64_and_pushes_only_outside_prs(variant):
+def test_gpu_workflow_builds_amd64_and_publishes_only_from_upstream(variant):
     workflow = yaml.load((ROOT / ".github/workflows/docker.yml").read_text(), Loader=yaml.BaseLoader)
     assert "pull_request" in workflow["on"]
     images = workflow["jobs"]["image"]["strategy"]["matrix"]
@@ -66,7 +86,7 @@ def test_gpu_workflow_builds_only_amd64_and_pushes_only_outside_prs(variant):
     assert build["target"] == variant
     assert build["platforms"] == "linux/amd64"
     assert build["tags"] == "${{ steps.meta.outputs.tags }}"
-    assert build["push"] == "${{ github.event_name != 'pull_request' }}"
+    assert build["push"] == "${{ github.repository == 'seeARMS/keystone' && github.event_name != 'pull_request' }}"
 
 
 def _build_step(job):
@@ -75,6 +95,23 @@ def _build_step(job):
         step["with"] for step in workflow["jobs"][job]["steps"]
         if step.get("uses") == "docker/build-push-action@v6"
     )
+
+
+def test_fork_builds_without_publishing():
+    def jobs(name):
+        path = ROOT / ".github/workflows" / f"{name}.yml"
+        return yaml.load(path.read_text(), Loader=yaml.BaseLoader)["jobs"]
+
+    upstream = "github.repository == 'seeARMS/keystone' &&"
+    publish = f"{upstream} github.event_name != 'pull_request'"
+    assert jobs("release")["release"]["if"].startswith(upstream)
+    assert upstream in jobs("docs")["docs"]["env"]["DEPLOY"]
+    docker = jobs("docker")
+    assert docker["merge"]["if"] == publish
+    assert "push=${{ " + publish + " }}" in _build_step("image")["outputs"]
+    for name in ("image", "intel", "cuda"):
+        login = next(step for step in docker[name]["steps"] if step.get("uses") == "docker/login-action@v3")
+        assert login["if"] == publish
 
 
 def test_intel_build_caches_its_own_scope():
@@ -97,9 +134,14 @@ def test_cuda_build_reads_the_amd64_image_cache_and_exports_none():
 
 
 @pytest.mark.parametrize("dockerfile", ["Dockerfile", "docker/Dockerfile.aio"])
-def test_cuda_stage_installs_gpu_wheels_and_leaves_provider_choice_to_the_user(dockerfile):
+@pytest.mark.parametrize("target", ["cuda", "cuda12"])
+def test_cuda_stage_installs_gpu_wheels_and_leaves_provider_choice_to_the_user(dockerfile, target):
     contents = (ROOT / dockerfile).read_text()
-    cuda = contents.split("FROM runtime AS cuda\n", 1)[1].partition("\nFROM ")[0]
+    cuda = contents.split(f"FROM runtime AS {target}\n", 1)[1].partition("\nFROM ")[0]
+    requirements = f"docker/{target}-requirements.txt"
+    assert f"source={requirements}," in cuda
+    assert f"!{requirements}" in (ROOT / ".dockerignore").read_text().splitlines()
+    assert (ROOT / requirements).is_file()
     assert "pip uninstall -y onnxruntime" in cuda
     assert "-r /tmp/cuda-requirements.txt" in cuda
     assert "ldconfig" in cuda

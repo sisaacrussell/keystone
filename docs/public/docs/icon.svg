@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <!-- Keystone's mark: an archway of three stones, the keystone in blue. Same artwork as src/components/Mark.astro. -->
+  <style>
+    .tile { fill: #171717 } .stone { fill: #fafafa } .key { fill: #3d8fff }
+    @media (prefers-color-scheme: dark) { .tile { fill: #ededed } .stone { fill: #0a0a0a } .key { fill: #006bff } }
+  </style>
+  <rect class="tile" width="24" height="24" rx="6"/>
+  <g transform="translate(0 0.2)">
+    <path class="stone" d="M4 18.6L4 15.2A8 8 0 0 1 8.37 8.07L10.18 11.64A4 4 0 0 0 8 15.2L8 18.6Z"/>
+    <path class="key" d="M9.53 7.59A8 8 0 0 1 14.47 7.59L13.24 11.4A4 4 0 0 0 10.76 11.4Z"/>
+    <path class="stone" d="M15.63 8.07A8 8 0 0 1 20 15.2L20 18.6L16 18.6L16 15.2A4 4 0 0 0 13.82 11.64Z"/>
+  </g>
+</svg>

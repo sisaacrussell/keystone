@@ -8,6 +8,7 @@
 !docker/postgres-entrypoint.sh
 !docker/Dockerfile.aio
 !docker/cuda-requirements.txt
+!docker/cuda12-requirements.txt
 !docker/install-intel.sh
 !docker/aio-entrypoint.sh
 !config.example.yaml
@@ -17,5 +18,13 @@
 !NOTICE
 !src/
 !src/**
+!packages/
+!packages/keystone-perception/
+!packages/keystone-perception/src/
+!packages/keystone-perception/src/**
+!packages/keystone-perception/NOTICE
+!packages/keystone-perception/LICENSE
+!packages/keystone-perception/README.md
+!packages/keystone-perception/pyproject.toml
 **/__pycache__/
 **/*.pyc

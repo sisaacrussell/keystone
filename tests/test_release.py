@@ -19,7 +19,7 @@ def test_version_has_one_source():
     assert "version" not in project["project"] and "version" in project["project"]["dynamic"]
     assert project["tool"]["setuptools"]["dynamic"]["version"] == {"attr": "keystone.brand.APP_VERSION"}
     assert release["read_version"]() == APP_VERSION
-    assert re.findall(r"^  release=(.*)$", (ROOT / "README.md").read_text(), re.M) == [f"v{APP_VERSION}"] * 2
+    assert re.findall(r"^  release=(.*)$", (ROOT / release["INSTALL_DOCS"]).read_text(), re.M) == [f"v{APP_VERSION}"] * 2
 
 
 def test_home_assistant_app_runs_this_release():
@@ -48,12 +48,13 @@ def test_prepare_writes_every_copy_of_the_version(tree):
     release["prepare"]("9.9.9", "Adds a feature. (#1)\n", root=tree)
 
     assert release["read_version"](tree) == "9.9.9"
-    assert re.findall(r"^  release=(.*)$", (tree / "README.md").read_text(), re.M) == ["v9.9.9"] * 2
+    assert re.findall(r"^  release=(.*)$", (tree / release["INSTALL_DOCS"]).read_text(), re.M) == ["v9.9.9"] * 2
     assert yaml.safe_load((tree / release["HA_CONFIG"]).read_text())["version"] == "9.9.9"
     assert json.loads((tree / release["DEMO_FIXTURE"]).read_text())["status"]["version"] == "9.9.9"
     assert release["release_notes"]("9.9.9", tree) == "Adds a feature. (#1)"
     body = release["release_body"]("9.9.9", tree)
     assert body.startswith("Adds a feature. (#1)\n\n") and "`:9.9`" in body and "`:9.9.9-intel`" in body and "`:9.9.9-cuda`" in body
+    assert body.endswith(f"[support it]({release['SUPPORT_URL']}) with a tip or a GitHub sponsorship.")
     for changelog in (release["CHANGELOG"], release["HA_CHANGELOG"]):
         text = (tree / changelog).read_text()
         assert text.index("## 9.9.9") < text.index(f"## {APP_VERSION}"), changelog

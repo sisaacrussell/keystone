@@ -121,7 +121,10 @@ def _probe_vaapi_ffmpeg(ffmpeg_path: str, device: str) -> bool:
             [
                 ffmpeg_path, "-hide_banner", "-loglevel", "error", "-nostdin",
                 "-init_hw_device", f"vaapi=va:{device}",
-                "-f", "lavfi", "-i", "nullsrc=s=16x16", "-frames:v", "1", "-f", "null", "-",
+                "-filter_hw_device", "va",
+                "-f", "lavfi", "-i", "nullsrc=s=64x64",
+                "-vf", "format=nv12,hwupload,scale_vaapi=w=32:h=32:format=nv12,hwdownload,format=nv12",
+                "-frames:v", "1", "-f", "null", "-",
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

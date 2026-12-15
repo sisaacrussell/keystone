@@ -20,6 +20,7 @@ import aiohttp
 import numpy as np
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from keystone import stt as stt_mod
 from keystone.config import Config, SttConfig, load_config
@@ -837,6 +838,164 @@ async def test_openai_compatible_backend_posts_wav(tmp_path):
         await runner.cleanup()
 
 
+@pytest.fixture
+def windowed_stt_clip():
+    sr = stt_mod.SAMPLE_RATE
+    # The small DC bias is present in the original samples uploaded to the server.
+    audio = np.full(20 * sr, 0.05, dtype=np.float32)
+    bursts = [(sr // 2, 2 * sr), (19 * sr // 4, 25 * sr // 4), (17 * sr, 18 * sr)]
+    for start, end in bursts:
+        audio[start:end] += 0.2 * np.sin(2 * np.pi * 440 * np.arange(end - start) / sr)
+    return audio, bursts
+
+
+def test_voiced_windows_skip_silence_and_move_cut_off_speech(windowed_stt_clip):
+    audio, bursts = windowed_stt_clip
+    sr = stt_mod.SAMPLE_RATE
+    assert stt_mod._voiced_windows(np.full_like(audio, 0.05), 5.0) == []
+    windows = stt_mod._voiced_windows(audio, 5.0)
+
+    assert bursts[1][0] < 5 * sr < bursts[1][1]
+    # The activity gate can add a partial 20 ms frame at either edge of a burst.
+    # Padding before the second burst stops at the quiet cut at 4,720 ms.
+    assert windows == [
+        (start_ms * sr // 1000, end_ms * sr // 1000)
+        for start_ms, end_ms in [(250, 2270), (4720, 6510), (16750, 18270)]
+    ]
+
+
+async def test_openai_windowed_requests_original_wav_and_orders_cues(windowed_stt_clip):
+    audio, _ = windowed_stt_clip
+    sr = stt_mod.SAMPLE_RATE
+    audio[19 * sr :] = audio[sr : 2 * sr]  # Voiced samples past the configured cap.
+    windows = stt_mod._voiced_windows(audio[: 19 * sr], 5.0)
+    texts = ["Leave it at the door.", "I'll get it.", "Thanks for watching."]
+    replies = {
+        stt_mod.audio_to_wav_bytes(audio[start:end]): i
+        for i, (start, end) in enumerate(windows)
+    }
+    received = []
+    last_uploaded = asyncio.Event()
+
+    async def handler(request: web.Request) -> web.Response:
+        form = await request.post()
+        upload = form["file"]
+        assert upload.filename == "audio.wav" and upload.content_type == "audio/wav"
+        index = replies[upload.file.read()]
+        received.append((index, request.headers.get("Authorization"), {
+            key: form[key] for key in form if key != "file"
+        }))
+        # Hold the first response until the other requests are in flight.
+        if index == 0:
+            await asyncio.wait_for(last_uploaded.wait(), timeout=2)
+        if index == 2:
+            last_uploaded.set()
+        return web.json_response({"text": texts[index]})
+
+    app = web.Application()
+    app.router.add_post("/v1/audio/transcriptions", handler)
+    async with TestServer(app) as server:
+        t = OpenAICompatibleTranscriber(SttConfig(
+            base_url=str(server.make_url("/v1")), model="fixture-transcribe", api_key="sk-local",
+            language="EN", window_seconds=5, max_audio_seconds=19, timeout_seconds=5,
+        ))
+        try:
+            assert await t.transcribe(audio) == [
+                SttSegment(round(start * 1000 / sr), round(end * 1000 / sr), text)
+                for (start, end), text in zip(windows[:2], texts[:2], strict=True)
+            ]
+            assert await t.transcribe(np.zeros(sr, dtype=np.float32)) == []
+            assert t.status()["windowSeconds"] == 5
+            assert t.status()["transcriptions"] == 2
+            assert sorted(received) == [
+                (index, "Bearer sk-local", {
+                    "model": "fixture-transcribe", "response_format": "json", "language": "en",
+                })
+                for index in range(3)
+            ]
+        finally:
+            await t.close()
+
+
+@pytest.mark.parametrize(("model", "field"), [
+    ("gpt-transcribe", "languages[]"),
+    ("gpt-4o-mini-transcribe", "language"),
+    ("whisper-1", "language"),
+])
+async def test_openai_language_hint_field_matches_model(windowed_stt_clip, model, field):
+    audio, _ = windowed_stt_clip
+    forms = []
+
+    async def handler(request: web.Request) -> web.Response:
+        form = await request.post()
+        forms.append({key: form.getall(key) for key in form if key != "file"})
+        return web.json_response({"text": "Hello there."})
+
+    app = web.Application()
+    app.router.add_post("/v1/audio/transcriptions", handler)
+    async with TestServer(app) as server:
+        t = OpenAICompatibleTranscriber(SttConfig(
+            base_url=str(server.make_url("/v1")), model=model, language="FR", window_seconds=5,
+        ))
+        try:
+            await t.transcribe(audio)
+        finally:
+            await t.close()
+    [other] = {"language", "languages[]"} - {field}
+    assert forms
+    for form in forms:
+        assert form[field] == ["fr"] and other not in form
+
+
+async def test_openai_windowed_silent_clip_keeps_last_error(windowed_stt_clip):
+    audio, _ = windowed_stt_clip
+
+    async def handler(request: web.Request) -> web.Response:
+        await request.read()
+        return web.json_response({"error": {"message": "Incorrect API key provided."}}, status=401)
+
+    app = web.Application()
+    app.router.add_post("/v1/audio/transcriptions", handler)
+    async with TestServer(app) as server:
+        t = OpenAICompatibleTranscriber(SttConfig(
+            base_url=str(server.make_url("/v1")), model="gpt-transcribe", window_seconds=5,
+        ))
+        try:
+            with pytest.raises(RuntimeError, match="HTTP 401"):
+                await t.transcribe(audio)
+            assert await t.transcribe(np.zeros(stt_mod.SAMPLE_RATE, dtype=np.float32)) == []
+            assert "HTTP 401" in t.status()["lastError"]
+        finally:
+            await t.close()
+
+
+@pytest.mark.parametrize(("model", "body", "status", "hint"), [
+    ("gpt-transcribe", "Invalid request.", 400, True),
+    ("fixture-transcribe", "Unsupported response_format.", 400, True),
+    ("fixture-transcribe", "Unsupported timestamps.", 400, True),
+    ("whisper-1", "Invalid request.", 400, False),
+    ("gpt-transcribe", "Unavailable.", 503, False),
+])
+async def test_openai_legacy_http_error_window_hint(model, body, status, hint):
+    async def handler(request: web.Request) -> web.Response:
+        await request.read()
+        return web.json_response({"error": {"message": body}}, status=status)
+
+    app = web.Application()
+    app.router.add_post("/v1/audio/transcriptions", handler)
+    async with TestServer(app) as server:
+        t = OpenAICompatibleTranscriber(SttConfig(base_url=str(server.make_url("/v1")), model=model))
+        try:
+            with pytest.raises(RuntimeError, match=rf"STT server HTTP {status}:") as exc:
+                await t.transcribe(np.zeros(stt_mod.SAMPLE_RATE, dtype=np.float32))
+            assert body in str(exc.value)
+            assert ("stt.window_seconds" in str(exc.value)) == hint
+            assert "RuntimeError:" in t.status()["lastError"]
+            assert t.status()["transcriptions"] == 0
+        finally:
+            await t.close()
+
+
 # ---------------------------------------------------------------------------------------------
 # Model pinning + SHA-256 verification
 # ---------------------------------------------------------------------------------------------
@@ -937,6 +1096,40 @@ def test_openvino_int8_encoder_skips_gpu_warning_when_acceleration_disabled(
         t._load_sync()
     assert t.status()["encoderProvider"] == t.status()["decoderProvider"] == stt_mod.CPU_EP
     assert "set stt.quantization to fp16 or fp32" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("devices", "warned"),
+    [((("CPU", "CPU"),), False), ((("CPU", "CPU"), ("GPU.0", "Intel GPU")), True)],
+)
+def test_openvino_int8_encoder_gpu_warning_needs_an_openvino_gpu(
+    tmp_path, monkeypatch, caplog, devices, warned
+):
+    import onnxruntime as ort
+    from tokenizers import Tokenizer
+
+    from keystone import ort_runtime
+
+    t = WhisperOnnxTranscriber(SttConfig(model_dir=str(tmp_path), quantization="int8"))
+    (tmp_path / "generation_config.json").write_text("{}")
+    monkeypatch.setattr(t, "_ensure_files_sync", lambda: None)
+    monkeypatch.setattr(Tokenizer, "from_file", lambda _: None)
+    monkeypatch.setattr(t, "_init_vocab", lambda _: None)
+    monkeypatch.setattr(ort, "get_available_providers", lambda: [stt_mod.OPENVINO_EP, stt_mod.CPU_EP])
+    monkeypatch.setattr(
+        ort_runtime, "probe_openvino_status", lambda: ort_runtime.OpenVinoProbeResult(devices)
+    )
+    cpu = Mock()
+    cpu.get_providers.return_value = [stt_mod.CPU_EP]
+    sessions = [RuntimeError("the graph is not acyclic"), cpu, cpu] if warned else [cpu, cpu]
+    create = Mock(side_effect=sessions)
+    monkeypatch.setattr(ort, "InferenceSession", create)
+    with caplog.at_level("WARNING"):
+        t._load_sync()
+    assert t.status()["encoderProvider"] == stt_mod.CPU_EP
+    first_provider = create.call_args_list[0].kwargs["providers"][0]
+    assert first_provider == (stt_mod.OPENVINO_EP if warned else stt_mod.CPU_EP)
+    assert ("set stt.quantization to fp16 or fp32" in caplog.text) is warned
 
 
 def test_rejected_fp16_decoder_retries_only_decoder(tmp_path, monkeypatch):

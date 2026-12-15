@@ -1,0 +1,153 @@
+---
+title: Hardware & sizing
+searchTitle: Keystone hardware requirements for UniFi Protect
+description: What computer Keystone needs, when a GPU helps, how much memory each feature adds, and how to tune Keystone for 2–4 GB hosts.
+---
+
+Any 64-bit Linux computer or Mac on the same network as UniFi Protect can run Keystone. Find Anything search and third-party camera detections run on the CPU in about 4 GB of RAM. With faces, license plates, speech transcripts and Enhance Face all on, plan for about 8 GB.
+
+You don't need a GPU for anything but event descriptions, and even those can come from a hosted API instead.
+
+<div id="the-short-answer" />
+
+## What computer do I need? [#what-computer]
+
+<div id="how-much-ram-and-cpu" />
+
+### RAM and CPU [#ram-and-cpu]
+
+| Computer | What it runs |
+| --- | --- |
+| **2–3 GB RAM**, such as a Raspberry Pi, an N100 mini PC or a small LXC | Find Anything search and a few cameras with low-RAM settings (`embeddings.quantization: int8`). See [Tuning for 2–4 GB hosts](#low-memory-tuning). |
+| **4 GB RAM, 2–4 CPU cores** (typical) | Comfortable for Find Anything search and up to ~7 HD third-party cameras on CPU. |
+| **8 GB RAM** | Recommended if you turn on faces, license plates, speech transcripts and Enhance Face all at once. |
+
+On a Home Assistant Green or another 4 GB ARM host, choose the `lite` memory profile in the Home Assistant app and turn off features you don't use. See [Home Assistant Green](/docs/install/home-assistant/#home-assistant-green) and [feature switches](/docs/install/home-assistant/#feature-switches).
+
+Third-party camera detections only run while there's motion. Seven 1080p cameras use about 6% of an Intel Core Ultra 5.
+
+<div id="event-descriptions" />
+
+### Do I need a GPU? [#do-i-need-a-gpu]
+
+**Not for search, third-party detections, faces, plates or transcripts.** Those all run well on CPU. Supported models can also use [Intel OpenVINO](/docs/hardware/intel/), [NVIDIA CUDA](/docs/hardware/nvidia/), [AMD MIGraphX](/docs/hardware/amd/) or [Apple Silicon CoreML](/docs/hardware/apple-silicon/).
+
+**A GPU helps with local event descriptions.** Descriptions come from a vision model. You can run it on the same computer, on another one with a GPU, or use a hosted API.
+
+<div id="mac-mini-sizing" />
+
+| Where the vision model runs | Time per description |
+| --- | --- |
+| A discrete GPU with 6–12 GB VRAM, such as an RTX 3060/4060 or an Intel Arc, or an Apple Silicon Mac with unified memory (see [Mac mini sizing](/docs/hardware/apple-silicon/#mac-mini-sizing)), using `qwen3.5:9b` (or `qwen3.5:4b` on 6–8 GB cards) | **2–5 seconds** |
+| An Intel integrated GPU with the [built-in OpenVINO model](/docs/features/event-descriptions/#openvino) (2B to 8B on an Iris Xe) | About **5–12 seconds** |
+| An integrated GPU through Ollama | About **20–25 seconds** |
+| No GPU: a hosted OpenAI or Anthropic API | No local hardware |
+
+Without a GPU, you can use a hosted OpenAI or Anthropic API or disable descriptions.
+
+Keystone's [built-in OpenVINO model](/docs/features/event-descriptions/#openvino) needs no separate server. Choose `qwen3-vl-2b` (1.8 GB), `qwen3-vl-4b` (3.1 GB) or `qwen3-vl-8b` (5.5 GB). It runs on x86-64 only.
+
+### Google Coral [#google-coral]
+
+Google Coral is not supported. Keystone uses ONNX models that don't fit in Coral's ~8 MB memory, and regular CPUs handle motion-gated detection easily (~6% CPU for seven 1080p cameras on an Intel Core Ultra 5).
+
+<div id="gpus-and-accelerators" />
+
+## GPUs and accelerators [#accelerators]
+
+A GPU makes Keystone's own models faster and decodes third-party camera video, but none of it is required.
+
+| Hardware | What Keystone uses it for |
+| --- | --- |
+| [Intel](/docs/hardware/intel/) Alder Lake, Raptor Lake, N100, Core Ultra or Arc | OpenVINO for the models and VA-API for video. The Docker and Unraid Intel images also cover older Gen8, Gen9 and Gen11 graphics. |
+| [NVIDIA](/docs/hardware/nvidia/) | CUDA for the models. Needs a CUDA 13.0-compatible driver. Tested on an RTX 3070 and a DGX Spark. |
+| [AMD](/docs/hardware/amd/) | VA-API for video. Supported Radeon GPUs can also run the models with MIGraphX: on a Radeon 780M, the camera detector drops from 275 ms on the CPU to 14 ms. |
+| [Apple Silicon](/docs/hardware/apple-silicon/) | CoreML for the face models and VideoToolbox for video. |
+| Google Coral | Not supported. See [Google Coral](#google-coral). |
+
+<Cards>
+  <Card title="Intel GPU / NPU" href="/docs/hardware/intel/" description="OpenVINO inference and VA-API decode and transcoding" />
+  <Card title="NVIDIA" href="/docs/hardware/nvidia/" description="CUDA inference with Docker Compose or native installs" />
+  <Card title="AMD" href="/docs/hardware/amd/" description="VA-API decode and MIGraphX inference" />
+  <Card title="Apple Silicon" href="/docs/hardware/apple-silicon/" description="CoreML inference, VideoToolbox decode and local captions" />
+</Cards>
+
+<div id="memory-each-feature-adds" />
+
+## Memory and speed at a glance [#memory-and-speed]
+
+| Feature | Memory | Typical speed | Notes |
+| --- | --- | --- | --- |
+| **Base (Find Anything + AI Port detections)** | ~3.5–4.5 GB RAM *(~2 GB with `int8`)* | Instant search; ~6% CPU for 7× 1080p cameras | Runs on CPU |
+| **Event descriptions (vision model)** | 6–12 GB VRAM on your Ollama host *(or cloud API)*; built-in OpenVINO: 1.8–5.5 GB model on disk, ~6 GB RAM for 8B | 2–5 s (discrete GPU) / ~24 s (iGPU, Ollama) / 5–12 s (Intel iGPU, built-in OpenVINO) | Optional; runs on a separate box or cloud, or inside Keystone with `provider: openvino` |
+| **Face recognition** *(optional)* | +0.3–0.5 GB RAM | ~0.1–0.3 s per frame | CPU |
+| **Speech transcripts** *(optional)* | +0.3 GB RAM (`whisper-base`) | Under 1 s for a 30 s clip | CPU (`whisper-small` uses ~1 GB) |
+| **License plates** *(optional)* | +0.15 GB RAM | ~50 ms per frame | CPU; shared across AI Key & AI Port |
+| **Package detection** *(AI Port)* | ~11 MB model *(loads only if used)* | ~60–100 ms per scan | CPU; loads when enabled in Protect |
+
+## Tuning for 2–4 GB hosts and faster descriptions [#low-memory-tuning]
+
+Use these profiles on a Raspberry Pi, an N100 or a small LXC.
+
+| Profile | Settings | CLIP RAM (measured)¹ | Est. Keystone total² |
+| --- | --- | --- | --- |
+| **Full** (default) | `quantization: fp32`, `lazy_text_model: true`, `analyze_max_width: 960` | ~1.6 GB idle, ~2.3 GB after first text search | ~3.5–4.5 GB |
+| **Balanced** | `quantization: int8` | ~0.42 GB idle, ~0.55–0.8 GB after first text search | ~2–3 GB |
+| **Lite** | `int8`, `text_model_idle_unload_seconds: 300`, `analyze_max_width: 640`, `detector_variant: yolox_tiny`, `embeddings.threads: 2` | ~0.42–0.8 GB | ~1.5–2 GB |
+
+¹ `onnxruntime` CPU provider, 4 threads, per-process RSS. ² Whole-process estimate; actual usage depends on camera count and enabled features.
+
+In `config.yaml`, the **Lite** profile looks like this:
+
+```yaml title="config.yaml"
+embeddings:
+  quantization: int8
+  text_model_idle_unload_seconds: 300
+  threads: 2
+aiport:
+  analyze_max_width: 640
+  detector_variant: yolox_tiny
+```
+
+The Home Assistant app sets similar profiles for you with its **Memory profile** option. See [Home Assistant Green](/docs/install/home-assistant/#home-assistant-green).
+
+### Search model precision [#search-precision]
+
+`embeddings.quantization: int8` (`KEYSTONE_EMBEDDINGS_QUANTIZATION`) is the biggest RAM saver: about 65–74% less RAM than `fp32`.
+
+- On ARM CPUs, search quality matches `fp32` closely (cosine ≥ 0.986).
+- On x86 AVX2 CPUs there is a slight drop in ranking precision, so keep `fp32` if you have ≥ 4–6 GB RAM.
+- Avoid `fp16` on CPU. It is slower and uses more RAM; use it on GPU only.
+- Avoid `q4`. It is about 4× slower on CPU.
+
+### Search text encoder [#text-encoder]
+
+`embeddings.lazy_text_model: true` (the default) only loads the search text encoder on your first Find Anything query. When there is no cached semantic tag index, Find Anything matches tags by words while Keystone builds the index in the background.
+
+Set `embeddings.text_model_idle_unload_seconds: 300` to free the encoder again when idle.
+
+### Analyzer and snapshot width [#analyzer-width]
+
+`aiport.analyze_max_width: 640` (default `960`, minimum `320`) lowers decode CPU on paired ONVIF cameras without affecting detection zone accuracy.
+
+`aiport.snapshot_max_width` (default `1920`) caps the width of the extra JPEG that FFmpeg encodes per sampled frame. AI Port uses it for thumbnails and live face scans. Set it to `0` to skip the extra encoding and use the analyzer frame. Valid widths from `320` through `analyze_max_width` have the same effect. At lower resolutions, thumbnails have less detail and distant faces may fall below `faces.min_face_px`.
+
+### Re-entry window [#reentry]
+
+`aiport.reentry_seconds` (default `0`) keeps an event open this long after everything in it leaves view. A person, vehicle or animal that comes back in the same colors, at the spot or through the frame edge where it left, keeps its event and thumbnail.
+
+- For a path that passes below the camera, try `25`.
+- The window starts at the last sighting and delays completion of the event.
+- Color is a weak cue, so two people in similar clothes at the same entrance can be grouped together, and under infrared a return starts a new event.
+
+Leave it at zero to record separate visits after an object leaves view.
+
+### Smaller caption inputs [#smaller-caption-inputs]
+
+Set `vision.frame_layout: strip` (the `openvino` provider already uses it) or `hybrid`, or lower `vision.max_image_side` to `640`. The time saved depends on how much of the request the model spends processing images. See [frame layouts](/docs/features/event-descriptions/#frame-layouts).
+
+## Network [#network]
+
+The computer must be on the same network as Protect, at its own IP address, so Protect can discover and adopt it. That rules out Docker Desktop on a Mac or Windows PC (see [Docker Desktop and OrbStack](/docs/install/docker/#nat)); on a Mac, Keystone [runs natively](/docs/install/macos/). If Keystone is on a different VLAN from Protect, see [adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vlans).
+
+Ready? [Choose an install method](/docs/install/).

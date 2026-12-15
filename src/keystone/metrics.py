@@ -152,6 +152,25 @@ def render_metrics(status: Mapping[str, Any]) -> str:
         _sub(search, "semanticIndex").get("ready"),
     )
 
+    search_db = _sub(status, "searchDb")
+    out.gauge(
+        "keystone_search_db_monitored",
+        "1 when the search database is monitored.",
+        search_db.get("monitored"),
+    )
+    db_state = search_db.get("state")
+    if isinstance(db_state, str):
+        out.family(
+            "keystone_search_db_state", "gauge", "Current search database state. The active state has value 1.",
+            [({"state": db_state}, 1)],
+        )
+        if db_state not in {"waiting", "not_monitored"}:
+            out.gauge(
+                "keystone_search_db_healthy",
+                "1 when Protect has connected and no search database issue has been detected.",
+                db_state == "connected",
+            )
+
     worker = _sub(status, "worker")
     out.family(
         "keystone_jobs_queued",

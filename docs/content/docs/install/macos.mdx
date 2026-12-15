@@ -1,0 +1,151 @@
+---
+title: macOS (Homebrew)
+searchTitle: Install Keystone on macOS with Homebrew
+description: Run Keystone natively on macOS 15+ with Homebrew, with LaunchDaemons, Local Network privacy, config paths, upgrades, PF forwarding and local vision.
+icon: Laptop
+---
+
+Keystone runs natively on macOS through Homebrew, so Protect can discover it over UDP without a Docker VM. A Mac mini makes a good always-on Keystone host, and on Apple Silicon the same Mac can run the vision model that writes event descriptions.
+
+## Before you start [#before-you-start]
+
+- Use macOS Sequoia (15) or newer on an Apple Silicon or Intel Mac on the same LAN as UniFi Protect, with [Homebrew](https://brew.sh).
+- Don't use Docker on a Mac. Docker Desktop does not support LAN host networking: Docker Desktop and OrbStack can't pass Protect's discovery broadcasts through, and they change the address Protect's connections arrive from (see [Docker Desktop and OrbStack](/docs/install/docker/#nat)).
+- Macs share memory between macOS, the vision model and Keystone's own models. Start with a 4B model on a 16 GB Mac and `qwen3.5:9b` with 24–32 GB or more. See [Mac mini sizing](/docs/hardware/apple-silicon/#mac-mini-sizing).
+
+## Install [#install]
+
+Run these commands as the Homebrew owner:
+
+```bash
+brew tap seearms/keystone
+brew install keystone
+keystone macos setup
+sudo "$(brew --prefix)/bin/keystone" macos install-daemons
+keystone doctor
+```
+
+During setup, enter your Protect console's IPv4 address and an optional Ollama URL (leave it blank to start with Find Anything search only). Setup configures PostgreSQL with `pgvector`, the search database Protect 7.3 and later uses for Find Anything. The installer starts Keystone and PostgreSQL as the Homebrew owner and migrates existing Homebrew user services.
+
+`install-daemons` stops the `brew services` jobs for Keystone and PostgreSQL and runs both as system [LaunchDaemons](#launchdaemons), so they start before anyone logs in, the AI Port can use port `443`, and they get macOS's Local Network permission without a prompt. If you started the selected PostgreSQL cluster manually with `pg_ctl`, stop it after setup and before `install-daemons`. The LaunchDaemon then starts the cluster with its updated listen address.
+
+`keystone doctor` checks the binaries, TLS, database extensions, password-rotation permissions, listeners, controller reachability, and any configured Ollama endpoint.
+
+<div id="adopt-it-in-protect" />
+
+Open the dashboard at `http://127.0.0.1:8088` (see [Dashboard](/docs/features/dashboard-and-integrations/#dashboard)) and adopt **AI Key** at the Mac's IP address in **UniFi Protect → UniFi Devices**. Then turn on **Basic Understanding** under **Settings → Intelligence**; [After adoption](/docs/after-adoption/) walks through it. If Keystone is on another VLAN, see [Adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vlans).
+
+<div id="use-apple-silicon-acceleration" />
+
+On Apple Silicon, see [Apple Silicon acceleration](/docs/hardware/apple-silicon/) to enable CoreML, VideoToolbox decode, and local captions.
+
+### Unattended setup and existing PostgreSQL clusters [#unattended-setup]
+
+Run setup without prompts, with your console's address:
+
+```bash
+keystone macos setup --non-interactive --controller 192.0.2.10 --ollama disabled
+```
+
+Setup selects an initialized Homebrew cluster with `pgvector` (or a compatible cluster already serving port `5432`) and restricts Protect's PostgreSQL login to the controller's IPv4 address. If the controller moves, rerun setup with the new address. Setup also applies `controller.trusted_peers` to PostgreSQL's rules; rerun it after you change them (for example when the [console routes Keystone's VLAN](/docs/networking/ports-and-vlans/#console-as-router)).
+
+## Local Network privacy [#local-network-privacy]
+
+If Protect lists an AI Key with a blank host and adoption fails under `brew services`, check **System Settings → Privacy & Security → Local Network** for Homebrew Python. A user LaunchAgent can miss multicast and broadcast discovery while a foreground run answers the same probes.
+
+To switch an existing setup, run the `install-daemons` command above (add `-c /path/to/config.yaml` for a custom config). System LaunchDaemons have automatic Local Network access. See [Apple's Local Network privacy technote](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy).
+
+### Check discovery [#check-discovery]
+
+Open **UniFi Devices** and run `keystone doctor` again. With the dashboard enabled, it reports UDP datagrams received, reply attempts, direct unicast announces, and socket errors since startup.
+
+If you rely on inbound discovery and the reply count stays at zero, run this during discovery (substitute your LAN interface for `en0`) to see whether console probes reach the Mac:
+
+```bash
+sudo tcpdump -ni en0 udp port 10001
+```
+
+Use `sudo lsof -nP -iUDP:10001` to identify other listeners, such as a discovery relay.
+
+## LaunchDaemons: headless Mac mini and AI Port on TCP 443 [#launchdaemons]
+
+For startup before login or to bind the virtual AI Port on TCP `443`, set `aiport.enabled: true` in config (if wanted), then run:
+
+```bash
+sudo "$(brew --prefix)/bin/keystone" macos install-daemons
+```
+
+This switches Keystone and PostgreSQL from user-level `brew services` to system LaunchDaemons running as the non-root Homebrew owner, with `launchd` handing off TCP `443` when AI Port uses port `443`. Rerun with the same flags after changing AI Port port or enablement, or after upgrading Keystone.
+
+Remove them with:
+
+```bash
+sudo "$(brew --prefix)/bin/keystone" macos uninstall-daemons
+```
+
+To restart Keystone under its LaunchDaemon, for example after a config change, run `sudo launchctl kickstart -k system/com.seearms.keystone`.
+
+### Power and FileVault [#power-and-filevault]
+
+Keystone holds an idle-sleep assertion while running (`KEYSTONE_MACOS_PREVENT_SLEEP=false` opts out). For a dedicated headless Mac, pass `--configure-power` to `install-daemons` so it never sleeps and restarts after a power cut. It applies `sudo pmset -a sleep 0 autorestart 1 womp 1`.
+
+```bash
+sudo "$(brew --prefix)/bin/keystone" macos install-daemons --configure-power
+```
+
+If FileVault is enabled on Apple Silicon, confirm how your Mac handles cold-boot unlock before relying on pre-login startup.
+
+### Interactive AI Port development with macOS PF [#pf]
+
+To develop the AI Port interactively without binding port `443`, keep `aiport.mgmt_port: 8443` and add an active `rdr-anchor "keystone"` in your PF translation ruleset. Put this rule in the anchor file, substituting your interface, Protect IP and Mac IP:
+
+```text title="keystone.pf"
+rdr pass on en0 inet proto tcp from 192.0.2.10 to 192.0.2.50 port 443 -> 192.0.2.50 port 8443
+```
+
+Load it with `sudo pfctl -a keystone -f /path/to/keystone.pf` (this keeps the controller's source IP for peer checks) and run `keystone run -c "$(brew --prefix)/etc/keystone/config.yaml"`.
+
+<div id="run-it-day-to-day" />
+
+## Config paths and upgrades [#config-paths-and-upgrades]
+
+| What | Where |
+| --- | --- |
+| Config | `$(brew --prefix)/etc/keystone/config.yaml` |
+| State and downloaded models | `$(brew --prefix)/var/lib/keystone` |
+| Logs | `$(brew --prefix)/var/log/keystone` |
+
+These paths persist across upgrades. After editing the config, restart Keystone: `sudo launchctl kickstart -k system/com.seearms.keystone` with LaunchDaemons. Every key is described in the [configuration reference](/docs/reference/configuration/).
+
+Upgrade with `brew upgrade keystone`, then rerun `install-daemons` with your original flags.
+
+Rerun `keystone macos setup` once after upgrading from an older release so the PostgreSQL runtime role's grant is tightened to its least-privilege form.
+
+If Protect later shows Keystone as **Connected to another console**, see [Resetting adoption](/docs/after-adoption/#resetting-adoption) for the macOS commands.
+
+<div id="write-descriptions-on-the-same-mac" />
+
+## Local vision (Ollama or MLX-VLM) [#local-vision]
+
+Install Ollama, start it, and pull a model sized for your Mac's memory, for example `qwen3.5:9b`, or `qwen3.5:4b-q4_K_M` on 16 GB Macs:
+
+```bash
+brew install ollama
+brew services start ollama
+ollama pull qwen3.5:9b
+```
+
+For headless startup, pass `--with-ollama` to `keystone macos install-daemons` in place of `brew services start ollama`.
+
+Set the vision settings in `config.yaml` and restart Keystone:
+
+```yaml title="config.yaml"
+vision:
+  provider: ollama
+  base_url: http://127.0.0.1:11434
+  model: qwen3.5:9b
+```
+
+See [MLX-VLM](/docs/hardware/apple-silicon/#mlx-vlm) to serve the model with MLX-VLM instead, or [Event descriptions](/docs/features/event-descriptions/#providers) for LM Studio, remote and cloud backends.
+
+On Apple Silicon, Keystone can also run its face models with CoreML on the CPU and Neural Engine, leaving the GPU free for descriptions, and decode third-party camera video with VideoToolbox, which `keystone macos setup` leaves off. See [Apple Silicon acceleration](/docs/hardware/apple-silicon/).

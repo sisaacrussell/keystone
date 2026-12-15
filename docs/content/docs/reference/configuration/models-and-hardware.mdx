@@ -1,0 +1,146 @@
+---
+title: Acceleration, faces, LPR & speech
+description: Every acceleration.*, faces.*, enhance.*, stt.* and lpr.* key in config.yaml for GPUs, face recognition, Enhance Face, Whisper transcripts and license plates.
+---
+
+Hardware acceleration providers, face recognition and enhancement, Speech-to-Text, and license plate recognition settings. See [Configuration overview](/docs/reference/configuration/) for file locations and `KEYSTONE_*` override rules.
+
+## acceleration [#acceleration]
+
+Hardware acceleration for ONNX Runtime inference and AI Port FFmpeg decode. Install OpenVINO support for native installs with `pip install -e ".[openvino]"` (or replace `onnxruntime` with `onnxruntime-openvino`). See [Intel](/docs/hardware/intel/), [NVIDIA](/docs/hardware/nvidia/), [AMD](/docs/hardware/amd/) and [Apple Silicon](/docs/hardware/apple-silicon/).
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `enabled` | `true` | `KEYSTONE_ACCEL_ENABLED` | `false` forces CPU inference and software decoding and disables hardware transcoding |
+| `provider` | `auto` | `KEYSTONE_ACCEL_PROVIDER` | `auto`, `cpu`, `openvino`, `coreml`, `cuda` or `migraphx`. CUDA and MIGraphX require an explicit selection. |
+| `cpu_models` | `[]` | `KEYSTONE_ACCEL_CPU_MODELS` | Model labels from the `inference` section of `/api/status` to keep on the CPU, for example `["face:w600k_r50"]`. Comma-separated in the variable. |
+| `openvino_device` | `AUTO:GPU,CPU` | `KEYSTONE_ACCEL_OPENVINO_DEVICE` | `GPU`, `NPU`, `CPU`, `AUTO:GPU,CPU` or `AUTO:NPU,GPU,CPU`. Keystone drops CPU from `AUTO` lists: `AUTO` runs models on the GPU or NPU it finds, and on ONNX Runtime's CPU provider when there is none. `CPU` uses OpenVINO's CPU plugin, which can use several GB more memory. On Intel xe GPUs with OpenVINO 2025.4 and several GPUs, or a GPU and an NPU, set `GPU` (or `GPU.1`) directly. |
+| `openvino_cache_dir` | `<state_dir>/ov_cache` | `KEYSTONE_ACCEL_OPENVINO_CACHE_DIR` | Persists compiled GPU/NPU blobs across restarts |
+| `openvino_precision` | `FP16` | `KEYSTONE_ACCEL_PRECISION` | `FP16`, `FP32` or `ACCURACY`. Applied on GPU/NPU, omitted on CPU. |
+| `openvino_gpu_large_allocations` | `true` | `KEYSTONE_ACCEL_OPENVINO_GPU_LARGE_ALLOCATIONS` | Sets `GPU_ENABLE_LARGE_ALLOCATIONS=YES` on GPU sessions to avoid Intel xe CCS CAT errors from NEO USM pooling. Ignored on CPU/NPU-only configs. |
+| `openvino_onnx_backend` | `auto` | `KEYSTONE_ACCEL_OPENVINO_ONNX_BACKEND` | Which OpenVINO compiles ONNX models for an Intel GPU: `onnxruntime` (the copy bundled with `onnxruntime-openvino`), `openvino` (the `openvino` package) or `auto` (`openvino` when `vision.provider` is `openvino` and `device.enabled` is true, otherwise `onnxruntime`). Both need `onnxruntime-openvino` installed. See [One OpenVINO with the built-in caption model](/docs/hardware/intel/#one-openvino). |
+| `coreml_compute_units` | `CPUAndNeuralEngine` | `KEYSTONE_ACCEL_COREML_COMPUTE_UNITS` | `CPUAndNeuralEngine`, `ALL`, `CPUAndGPU` or `CPUOnly` |
+| `coreml_model_format` | `MLProgram` | `KEYSTONE_ACCEL_COREML_MODEL_FORMAT` | `MLProgram` (benchmarked default) or `NeuralNetwork` |
+| `coreml_cache_dir` | `<state_dir>/coreml_cache` | `KEYSTONE_ACCEL_COREML_CACHE_DIR` | Persistent `.mlmodelc` cache |
+| `migraphx_precision` | `FP32` | `KEYSTONE_ACCEL_MIGRAPHX_PRECISION` | `FP32` or `FP16` (AMD MIGraphX) |
+| `migraphx_cache_dir` | `<state_dir>/migraphx_cache` | `KEYSTONE_ACCEL_MIGRAPHX_CACHE_DIR` | Compiled MIGraphX programs |
+| `ffmpeg_hwaccel` | `auto` | `KEYSTONE_ACCEL_FFMPEG_HWACCEL` | AI Port analyzer decode: `none`, `auto`, `vaapi` or `videotoolbox`. An unavailable `vaapi` or `videotoolbox` warns at AI Port startup; `auto` falls back silently. `keystone macos setup` writes `none` for new setups. |
+| `ffmpeg_device` | `/dev/dri/renderD128` | `KEYSTONE_ACCEL_FFMPEG_DEVICE` | Render node for VA-API decoding and encoding. With `auto`, Keystone checks other accessible render nodes if the default is missing. |
+| `ffmpeg_transcode` | `auto` | `KEYSTONE_ACCEL_FFMPEG_TRANSCODE` | AI Port H.265 relay encoder: `auto`, `none` or `vaapi`. See [VA-API transcoding](/docs/hardware/intel/#va-api-transcoding). |
+| `ffmpeg_transcode_rc_mode` | `bitrate` | `KEYSTONE_ACCEL_FFMPEG_TRANSCODE_RC_MODE` | `bitrate` (8 Mbps target, 12 Mbps maximum) or `cqp` (constant QP from the first attempt). With `bitrate`, the relay retries with CQP automatically when FFmpeg reports that the driver's supported modes don't fit and lists CQP. See [Rate control](/docs/hardware/intel/#rate-control). |
+| `ffmpeg_transcode_qp` | `26` | `KEYSTONE_ACCEL_FFMPEG_TRANSCODE_QP` | Integer from `1` to `51`, used with `cqp` and by the automatic CQP retry. Lower values keep more detail and make larger recordings. |
+| `restart_on_gpu_loss` | `true` | — | If the GPU context is lost (for example an Intel xe engine reset), every GPU model keeps failing until Keystone restarts. With this on, Keystone exits with code `75` so systemd `Restart=on-failure` or the Docker restart policy brings it back with a fresh GPU context. Set `false` if running without a process supervisor. |
+| `gpu_loss_max_restarts` | `3` | — | After this many GPU-loss restarts within `gpu_loss_window_minutes`, start on the CPU instead (no restart loop). At least `1`. |
+| `gpu_loss_window_minutes` | `30` | — | Window for `gpu_loss_max_restarts`. At least `1`. |
+
+See [GPU resets](/docs/hardware/intel/#gpu-resets).
+
+## faces [#faces]
+
+Local face recognition, off by default. Gallery layout: `<gallery_dir>/<Person Name>/*.jpg|png|webp` (5–10 clear photos each; `chmod 700`). See [Face recognition](/docs/features/face-recognition/) and [Face gallery](/docs/features/face-recognition/#face-gallery).
+
+<Callout type="warn" title="Model license">
+The default InsightFace weights are licensed for non-commercial research. YuNet is MIT and SFace is Apache-2.0.
+</Callout>
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `enabled` | `false` | `KEYSTONE_FACES_ENABLED` | Turn face recognition on |
+| `native_protect` | `true` | `KEYSTONE_FACES_NATIVE_PROTECT` | Native Protect Face Recognition (Protect Faces / Known Faces), reusing the same models with no extra RAM. AI Key: advertises `supportFaceRecognition` for legacy G4/G5 cameras (enable **Legacy Camera Enhancement → Face Recognition** in Protect). AI Port: adds `face` smart detections for paired ONVIF cameras. Works with an empty gallery. |
+| `gallery_dir` | `<state_dir>/faces` | `KEYSTONE_FACES_GALLERY_DIR` | Known-faces photo folders |
+| `model_dir` | `<state_dir>/models/face` | `KEYSTONE_FACES_MODEL_DIR` | Model folder |
+| `auto_download` | `true` | `KEYSTONE_FACES_AUTO_DOWNLOAD` | Download SHA-256-verified weights on first use. For offline YuNet/SFace, place the files in `model_dir` and set `false`. |
+| `detector` | `scrfd_2.5g` | — | `scrfd_2.5g`, `scrfd_500m` or `yunet` (640 px) |
+| `recognizer` | `w600k_r50` | — | `w600k_r50`, `w600k_mbf` or `sface` |
+| `det_size` | `640` | — | Detector input size. Use `640` with `yunet`. |
+| `threads` | `2` | `KEYSTONE_FACES_THREADS` | ONNX threads |
+| `min_det_score` | `0.6` | — | Minimum face detector score |
+| `min_face_px` | `40` | — | Faces smaller than this (short side, source pixels) are never matched |
+| `min_reference_face_px` | `64` | — | Minimum face size in a gallery photo |
+| `min_sharpness` | `15.0` | — | Minimum Laplacian variance of the native-resolution face crop |
+| `max_yaw` | `0.75` | — | Rejects near-profile faces (`0` is frontal) |
+| `min_similarity` | `0.45` | `KEYSTONE_FACES_MIN_SIMILARITY` | Combined (top-k mean + centroid) / 2 cosine score needed to name a person. Conservative: strangers should score well below this. |
+| `min_margin` | `0.10` | `KEYSTONE_FACES_MIN_MARGIN` | Required gap over the second-best person |
+| `top_k` | `3` | — | Reference photos averaged per person when scoring |
+| `max_faces_per_frame` | `8` | — | Faces examined per frame |
+| `max_frames` | `6` | — | Frames scanned per event (Protect thumbnails first, then VLM frames) |
+| `frame_max_side` | `2560` | — | Decode frames at up to this size (no upscaling) so small faces survive |
+| `refresh_interval_seconds` | `60` | — | How often Keystone checks the gallery folder for changed files |
+| `propagate` | `true` | `KEYSTONE_FACES_PROPAGATE` | Carry recognized names across cameras (person CLIP plus companion-object continuity) |
+| `propagation_seconds` | `90` | `KEYSTONE_FACES_PROPAGATION_SECONDS` | Window for carrying a name to nearby cameras |
+| `propagation_min_similarity` | `0.85` | `KEYSTONE_FACES_PROPAGATION_MIN_SIMILARITY` | CLIP person-crop similarity needed to inherit a name (fail-safe) |
+| `propagation_min_margin` | `0.05` | — | Required gap between the best and runner-up person match when carrying a name |
+| `propagation_companion_min_similarity` | `0.40` | `KEYSTONE_FACES_PROPAGATION_COMPANION_MIN_SIMILARITY` | Companion-object (vehicle, animal, package) CLIP floor when unambiguous. Range `0`–`1`. |
+
+For OpenCV Zoo models, set `detector: yunet`, `det_size: 640` and `recognizer: sface`. For offline installs, place `face_detection_yunet_2023mar.onnx` and `face_recognition_sface_2021dec.onnx` in `faces.model_dir` and set `faces.auto_download: false`.
+
+For tilted or ceiling-corner cameras where faces appear sideways in the frame, configure per-camera [`cameras.<camera-id>.face_scan_rotations`](/docs/reference/configuration/core/#cameras) (see [Tilted or ceiling-corner cameras](/docs/features/face-recognition/#tilted-cameras)).
+
+## enhance [#enhance]
+
+Native Protect **Face Image Enhancement** (`supportFaceEnhancement` / `enhanceImage`). Protect sends face crops; Keystone restores them and posts the JPEG back to Protect's `enhancedImages` table. See [Enhance Face](/docs/features/face-recognition/#enhance-face).
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `enabled` | `false` | `KEYSTONE_ENHANCE_ENABLED` | Answer Protect's **Enhance** button on face crops |
+| `backend` | `gfpgan` | `KEYSTONE_ENHANCE_BACKEND` | `gfpgan` (GFPGAN v1.4 ONNX, Apache-2.0, ~340 MB download, ~1 s per face on 2 CPU threads) or `pillow` (zero-download Lanczos + sharpen, for 2 GiB hosts). Falls back to `pillow` if the model can't load. |
+| `model_dir` | `<state_dir>/models/gfpgan` | `KEYSTONE_ENHANCE_MODEL_DIR` | Model folder |
+| `auto_download` | `true` | `KEYSTONE_ENHANCE_AUTO_DOWNLOAD` | Pinned Hugging Face commit, SHA-256 verified before loading |
+| `preload` | `false` | `KEYSTONE_ENHANCE_PRELOAD` | `false` loads the model on the first `enhanceImage` request; `true` loads it at startup |
+| `threads` | `2` | `KEYSTONE_ENHANCE_THREADS` | At least `1` |
+| `max_output_side` | `512` | `KEYSTONE_ENHANCE_MAX_OUTPUT_SIDE` | Long side of the stored JPEG; keeps Protect's `enhancedImages` rows lean. Range `64`–`2048`. |
+| `jpeg_quality` | `92` | `KEYSTONE_ENHANCE_JPEG_QUALITY` | Range `50`–`100` |
+| `idle_unload_seconds` | `300` | `KEYSTONE_ENHANCE_IDLE_UNLOAD_SECONDS` | Free the model's RAM after 5 idle minutes. `0` keeps it resident. |
+
+## stt [#stt]
+
+Native Protect Speech-to-Text: event transcripts (Protect featureFlags `supportTts` and `supportStt`). Off by default. The `onnx` backend runs OpenAI Whisper locally with the existing onnxruntime, numpy and tokenizers dependencies; weights are pinned and SHA-256 verified on first use. See [Speech-to-Text](/docs/features/speech-and-audio/#speech-to-text).
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `enabled` | `false` | `KEYSTONE_STT_ENABLED` | Turn transcripts on. Off by default to avoid surprise model downloads and RAM use. |
+| `backend` | `onnx` | `KEYSTONE_STT_BACKEND` | `onnx` (local Whisper) or `openai` (`POST /v1/audio/transcriptions` on speaches, a whisper.cpp server, OpenAI and similar) |
+| `model` | `whisper-base` | `KEYSTONE_STT_MODEL` | `onnx`: `whisper-tiny`, `whisper-base` or `whisper-small` (`whisper-base.en` and `whisper-small.en` are also accepted). `openai`: the server's model ID. |
+| `quantization` | `int8` | `KEYSTONE_STT_QUANTIZATION` | `onnx` only: `int8` (base ~77 MB, ~0.3 GiB RAM) or `fp32` (about 278 MiB for base); `fp16` and `q4` are also accepted |
+| `cuda_encoder` | `false` | `KEYSTONE_STT_CUDA_ENCODER` | Run the Whisper encoder on CUDA. Requires `quantization: fp32` and `acceleration.provider: cuda`; the decoder runs on CPU. See [Whisper on NVIDIA](/docs/hardware/nvidia/#whisper). |
+| `model_dir` | `<state_dir>/models/<model>` | `KEYSTONE_STT_MODEL_DIR` | `onnx` model folder |
+| `auto_download` | `true` | `KEYSTONE_STT_AUTO_DOWNLOAD` | Download pinned weights on first use |
+| `language` | empty | `KEYSTONE_STT_LANGUAGE` | Empty (or `auto`) auto-detects per 30 s window; or an ISO code such as `en` |
+| `threads` | `2` | `KEYSTONE_STT_THREADS` | At least `1` |
+| `base_url` | empty | `KEYSTONE_STT_BASE_URL` | `openai` backend, for example `http://192.0.2.30:8000/v1`. Required when `backend: openai` is enabled. |
+| `api_key` | empty | `KEYSTONE_STT_API_KEY` | `openai` backend |
+| `window_seconds` | `0` | `KEYSTONE_STT_WINDOW_SECONDS` | `openai` only: `0` requests native segment timestamps; `1`–`30` sends voiced windows, for GPT transcription models that return text without timestamps |
+| `timeout_seconds` | `90` | `KEYSTONE_STT_TIMEOUT` | Request timeout. Greater than `0`. |
+| `max_audio_seconds` | `120` | `KEYSTONE_STT_MAX_AUDIO_SECONDS` | Most audio sent per job. Greater than `0`. |
+
+`stt.model`, `stt.api_key` and `stt.base_url` are independent of the `vision.*` caption settings.
+
+## lpr [#lpr]
+
+Native UniFi Protect License Plate Recognition with a local YOLOX plate detector and fast-plate-ocr. One ~25 MB model set (Apache-2.0 detector + MIT OCR) is shared by the AI Key and AI Port, downloaded once and SHA-256 verified. Recognized plates are also mapped through [`vehicles`](/docs/reference/configuration/core/#vehicles). On the AI Key, plate text and Known Vehicles grouping attach to a vehicle detection Protect already has for that tracker. Without one (for example a parked car in a person event), Protect shows a license-plate crop with its confidence only. See [License plates](/docs/features/license-plates/).
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `enabled` | `false` | `KEYSTONE_LPR_ENABLED` | Turn plate recognition on |
+| `native_protect` | `true` | `KEYSTONE_LPR_NATIVE_PROTECT` | AI Key: advertises `supportLicensePlateRecognition` (Legacy Camera Enhancement → License Plate Recognition on G4/G5). AI Port: advertises `licensePlate` for paired ONVIF/Nest cameras. `false` only uses plates for captions and identities and never sends them to Protect. |
+| `detector` | `yolox_tiny` | `KEYSTONE_LPR_DETECTOR` | `yolox_tiny` (open-lpr, 20 MB) or `yolox_s` (US plates, 36 MB, more accurate) |
+| `ocr_model` | `cct_s_v2` | `KEYSTONE_LPR_OCR_MODEL` | `cct_s_v2` (5 MB) or `cct_xs_v2` (3 MB, faster) |
+| `model_dir` | `<state_dir>/models/lpr` | `KEYSTONE_LPR_MODEL_DIR` | Model folder |
+| `auto_download` | `true` | `KEYSTONE_LPR_AUTO_DOWNLOAD` | Download pinned weights on first use |
+| `threads` | `2` | `KEYSTONE_LPR_THREADS` | Range `1`–`16` |
+| `min_det_score` | `0.45` | `KEYSTONE_LPR_MIN_DET_SCORE` | Plate detector score. Range `0.05`–`0.99`. |
+| `min_ocr_confidence` | `0.65` | `KEYSTONE_LPR_MIN_OCR_CONFIDENCE` | Geometric-mean character confidence of the best read. Range `0.05`–`0.99`. |
+| `min_plate_chars` | `3` | `KEYSTONE_LPR_MIN_PLATE_CHARS` | `1` ≤ min ≤ max ≤ `10` |
+| `max_plate_chars` | `10` | `KEYSTONE_LPR_MAX_PLATE_CHARS` | `1` ≤ min ≤ max ≤ `10` |
+| `min_plate_px` | `24` | `KEYSTONE_LPR_MIN_PLATE_PX` | Ignore plates whose short side is smaller (source pixels). Range `8`–`512`. |
+| `max_frames` | `6` | `KEYSTONE_LPR_MAX_FRAMES` | Vehicle frames scanned per AI Key event. Range `1`–`32`. |
+| `stationary_cooldown_seconds` | `3600` | `KEYSTONE_LPR_STATIONARY_COOLDOWN_SECONDS` | Suppress same-position repeats per AI Key camera, near-identical reads included. `0` disables. |
+| `plate_formats` | `[us]` | `KEYSTONE_LPR_PLATE_FORMATS` | Fix look-alikes (`0`/`O`, `1`/`I`, `8`/`B` ...) for these formats: `us`, `de`. A plate the OCR assigns to a country only uses that country's format. With no clear country, every listed format applies, but a fix then needs support from other reads or beam alternatives. |
+| `reader` | `local` | `KEYSTONE_LPR_READER` | `local` or `openai` (AI Key only; local OCR still runs) |
+| `openai_base_url` | `https://api.openai.com/v1` | `KEYSTONE_LPR_OPENAI_BASE_URL` | OpenAI-compatible server for the OpenAI reader |
+| `openai_model` | empty | `KEYSTONE_LPR_OPENAI_MODEL` | Vision model, required when the OpenAI reader is enabled |
+| `openai_api_key` | empty | `KEYSTONE_LPR_OPENAI_API_KEY` | Key for the OpenAI reader |
+| `openai_max_crops` | `3` | `KEYSTONE_LPR_OPENAI_MAX_CROPS` | Crops per plate per eligible AI Key event. At least `1`. |
+| `openai_timeout_seconds` | `20.0` | `KEYSTONE_LPR_OPENAI_TIMEOUT` | Timeout per request. Greater than `0`. |
+
+The OpenAI reader's model and key are separate from `vision.*`. See [OpenAI plate reader](/docs/features/license-plates/#openai-plate-reader).

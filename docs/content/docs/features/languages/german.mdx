@@ -1,0 +1,60 @@
+---
+title: German search
+description: Search UniFi Protect with Find Anything in German, offline. Setup, example queries, German dates, clock times, parts of the day and language selection.
+---
+
+German uses the same language framework as [Dutch search](/docs/features/languages/dutch/). Translation, Ollama, language selection and the environment variables work the same way. To enable offline German [Find Anything](/docs/features/find-anything/) search, add this to `config.yaml` and restart Keystone.
+
+```yaml title="config.yaml"
+search:
+  language: de
+  translation:
+    enabled: true
+    backend: dictionary
+```
+
+Keystone parses time expressions in the controller's timezone and translates the visual terms before they reach CLIP. The [languages overview](/docs/features/languages/) lists every setting, environment variable and translation backend.
+
+## Example queries [#examples]
+
+| Example | What Keystone searches for |
+| --- | --- |
+| `rotes Auto`, `weißer Transporter` | Red car, white van |
+| `Person mit blauer Jacke`, `Frau mit Hut` | Person wearing a blue jacket, woman wearing a hat |
+| `Paketbote stellt ein Paket ab` | Delivery person dropping off a package |
+| `Person, die zur Haustür läuft` | Person walking to the front door |
+| `Fuchs im Garten letzte Nacht` | Fox in the garden, from 18:00 yesterday through 06:00 today, up to the current time |
+| `schwarze Katze gestern` | Black cat, during yesterday in the controller's timezone |
+| `rotes Auto gestern zwischen 14 und 16 Uhr` | Red car, yesterday between 14:00 and 16:00 |
+| `Hund zwischen 7 und 9 Uhr abends` | Dog, today between 19:00 and 21:00 |
+| `Transporter am 03.12.2026`, `Transporter gestern um halb vier` | Van on 3 December 2026, or within five minutes of 03:30 yesterday |
+
+## Time expressions [#time-expressions]
+
+Other supported expressions include `heute`, `vorgestern`, `heute Morgen`, `heute Abend`, `gestern früh`, `diese Woche`, `letztes Wochenende`, `in den letzten zwei Stunden`, `vor drei Tagen`, `seit 3 Stunden`, `letzten Montag`, `Montagabend`, `von Montag bis Mittwoch`, `am 2. Dezember` and `im November`. Dates are day first and accept `.`, `-` or `/` as separators. Date ranges such as `vom 2. bis 5. Oktober` or `vom 1.10. bis 5.10.` are supported as well.
+
+### Clock times versus dates [#clock-times]
+
+Only a number followed by `Uhr`, with minutes, with `halb` or with a part of the day such as `abends` is a clock time. So `14.30 Uhr` is never read as a date, `von 2 bis 5 Oktober` stays a date range, and a bare `um 3` is left in the search text.
+
+After `vor`, `bis`, `seit`, `ab` or `nach`, a day and month with a dot such as `bis 15.05.` is a date. Add `Uhr` (`bis 15.05 Uhr`) to make it a time. `um 14.30` and `ab 14.30`, which cannot be a date, stay times, and so does `von 10.30 bis 11.45`. Next to a named part of the day, dotted numbers are times: `heute Abend zwischen 9.10 und 10.10` is 21:10–22:10.
+
+### Parts of the day [#dayparts]
+
+A part of the day applies to a 12-hour clock: `gestern Abend um 8 Uhr` selects 19:55–20:05 yesterday, `heute Abend zwischen 7 und 9 Uhr` selects 19:00–21:00, and `nachts zwischen 11 und 2 Uhr` or `zwischen 11 und 2 Uhr nachts` the most recent night from 23:00 to 02:00. A leading zero (`08:00`) or an hour after 12 makes the time explicit.
+
+A named part of the day such as `heute Morgen`, `gestern Abend` or `Montagabend` covers the same hours as in English and Dutch search: morning 05:00–12:00, afternoon 12:00–18:00, evening 18:00–24:00. The clock or clock range must lie inside it, so `heute Morgen zwischen 10 und 12 Uhr` works. `heute Abend um 13 Uhr`, `heute Morgen um 02:00` and `gestern Abend zwischen 9 und 7 Uhr` return a query error, and so does an English clock such as `gestern Abend at 08:00`.
+
+A part after the clock only marks the half of the day, like am and pm, so `um 4 Uhr morgens` is 04:00 and `um 5 Uhr abends` is 17:00. Afternoon covers up to 18:00 and evening starts at 17:00, so `um 9 Uhr nachmittags` and `um 4 Uhr abends` return a query error.
+
+### Calendar cutoffs [#calendar-cutoffs]
+
+Calendar cutoffs use controller-local days, like the Dutch ones. `vor 2. März` and `bis 2. März` end at the start of March 2, `seit` or `ab 2. März` start at the start of that day, and `nach 2. März` starts at the following midnight. `seit gestern` and `seit Montag` run up to now, `bis gestern` and `vor dem Montag` end where that day begins, and `bis vor 3 Tagen` ends at the start of the day three days ago. `vor 3 Tagen` on its own is that single day.
+
+## Translation and language selection [#translation]
+
+- The dictionary covers common camera objects, colours with their adjective endings, clothing, animals, actions and separable verbs. Spellings without umlauts or ß, such as `weisser` or `Strasse`, work as well. Verbs at the end of a relative clause move next to the subject before translation.
+- German capitalises every noun, so a capitalised phrase containing a known camera term is treated as a description, not as a name. Articles such as `die` or `des` don't count, so `Die Hard` and `Place des Arts` stay names. Configured vehicle nicknames and quoted text stay unchanged, including German quotes, as in `rotes Auto "Schwarze Katze"` or `Person mit „Hund“`.
+- With `language: auto`, the language that reads more of the query wins, so `Auto vom 2. bis 5. Oktober` is German and `auto voor 2-3-2026` is Dutch. On a tie, Dutch is checked first. Words that also read as English, such as `Auto`, `kind`, `die`, `im`, `des` or `Hut`, are not enough on their own to select German, and neither is a bare number such as `2.5`. For consistently German searches, use `language: de`.
+
+The `none` and `ollama` backends, the Ollama fallback and cache, and the environment variables work as described for [Dutch search](/docs/features/languages/dutch/); use `de` as the language code.

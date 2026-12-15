@@ -1,0 +1,158 @@
+---
+title: Speech-to-Text and Smart Audio
+description: Transcribe speech into Protect's event timeline with local Whisper or a hosted API, and run all 9 Protect Smart Audio alarms on paired third-party cameras.
+icon: AudioLines
+---
+
+Keystone adds two audio features to Protect, both off by default:
+
+- **Speech-to-Text** transcribes what was said on audio-capable cameras into Protect's event timeline. This is speech-to-text, *not* spoken narration of descriptions.
+- **Smart Audio** gives cameras paired to Keystone's [virtual AI Port](/docs/features/third-party-cameras/) all 9 Protect Smart Audio alarms: speech, barking, baby crying, smoke and CO alarms, sirens, burglar and car alarms, car horns, and glass break.
+
+## Speech-to-Text [#speech-to-text]
+
+Keystone fetches the event's audio-only export from Protect, decodes it to 16 kHz mono audio and transcribes it with Whisper. Segment timestamps line up with event playback in Protect.
+
+### Turn it on [#turn-on-stt]
+
+<Steps>
+<Step>
+
+#### Enable it in Keystone
+
+```yaml title="config.yaml"
+stt:
+  enabled: true
+  backend: onnx           # local Whisper (or "openai" for a compatible transcription server)
+  model: whisper-base     # whisper-tiny | whisper-base | whisper-small
+```
+
+In the Home Assistant app, use the **Speech-to-Text** [feature switch](/docs/install/home-assistant/#feature-switches) (on by default) instead. Restart Keystone.
+
+</Step>
+<Step>
+
+#### Enable it in Protect
+
+Under **Protect → Settings → Intelligence**:
+
+- On Protect 7.4 and later, toggle **Basic Understanding** **Off → On** and click **Apply Changes**, or switch to **Selected Only** and toggle the **Speech to Text** icon per camera. See [Protect 7.4 Basic Understanding](/docs/after-adoption/#protect-7-4-basic-understanding).
+- On Protect 7.3, enable **Speech-to-Text**.
+
+</Step>
+<Step>
+
+#### Turn on Speech audio detection
+
+Enable **Speech** audio detection on audio-capable cameras. On cameras paired to Keystone's AI Port, Keystone provides that detection itself (see [Smart Audio](#smart-audio)).
+
+</Step>
+</Steps>
+
+Local CPU inference needs no extra packages. Cameras without a microphone return an empty transcript instead of stalling. The default `whisper-base` adds about 0.3 GB of RAM and transcribes a 30-second clip in under 1 second on a CPU; `whisper-small` uses about 1 GB. To run the local Whisper encoder on an NVIDIA GPU, see [Whisper on CUDA](/docs/hardware/nvidia/#whisper).
+
+### Use a transcription server or hosted API [#stt-openai]
+
+The `openai` backend posts audio to `/v1/audio/transcriptions` on an OpenAI-compatible server, such as speaches, a whisper.cpp server or OpenAI. For GPT transcription models that return text without timestamps, opt in to voiced windows:
+
+```yaml title="config.yaml"
+stt:
+  enabled: true
+  backend: openai
+  base_url: https://api.openai.com/v1
+  model: gpt-transcribe
+  api_key: ""             # Set your key here or via KEYSTONE_STT_API_KEY
+  window_seconds: 5
+```
+
+- **Cue times are approximate.** Each cue spans the speech in its window with a short pad.
+- **Only voiced audio is sent.** For each Protect Speech-to-Text job, Keystone sends only these trimmed windows from the event's audio-only export, up to `stt.max_audio_seconds`. It skips quiet stretches it can tell apart from speech, so a clip with steady background noise throughout may be sent in full. Hosted APIs bill for the audio sent.
+- **Separate from vision.** `stt.model`, `stt.api_key` and `stt.base_url` are independent of the `vision.*` caption settings.
+- **Native timestamps.** Set `stt.window_seconds` (or `KEYSTONE_STT_WINDOW_SECONDS`) to `0` to request native segment timestamps from a compatible model. Values from `1` to `30` use voiced windows.
+
+<Callout type="warn" title="whisper-1 shutdown">
+
+OpenAI's hosted `whisper-1` is scheduled to shut down on February 26, 2027. See [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations).
+
+</Callout>
+
+### Speech-to-Text settings [#stt-settings]
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `enabled` | `false` | Turns Speech-to-Text on. |
+| `backend` | `onnx` | `onnx` (local Whisper) or `openai` (`POST /v1/audio/transcriptions`). |
+| `model` | `whisper-base` | `onnx`: `whisper-tiny`, `whisper-base` or `whisper-small`. `openai`: the server's model ID. |
+| `quantization` | `int8` | `onnx`: `int8` (base about 77 MB, about 0.3 GiB RAM) or `fp32`. |
+| `cuda_encoder` | `false` | Opt in with `fp32` and `acceleration.provider: cuda`. |
+| `model_dir` | `<state_dir>/models/<model>` | Where the local model lives. |
+| `auto_download` | `true` | Downloads pinned, SHA-256-verified weights on first use. |
+| `language` | `""` | `""` auto-detects, or an ISO code such as `en`. |
+| `threads` | `2` | CPU threads for local Whisper. |
+| `base_url` | | `openai` backend server, such as `http://192.0.2.20:8000/v1`. |
+| `api_key` | `""` | `openai` backend key, or set `KEYSTONE_STT_API_KEY`. |
+| `window_seconds` | `0` | `openai` only: `0` uses native timestamps, `1`–`30` uses voiced windows. |
+| `timeout_seconds` | `90` | Time limit for a transcription. |
+| `max_audio_seconds` | `120` | Most audio sent or transcribed per job. |
+
+[`stt`](/docs/reference/configuration/models-and-hardware/#stt) in the configuration reference lists the same keys.
+
+## Smart Audio [#smart-audio]
+
+For paired AI Port cameras with audio, Keystone advertises all 9 Protect Smart Audio alarms. Turn on the ones you want per camera in Protect. They load only when you enable them in Protect, and nothing runs while Protect has all audio detections off.
+
+| Alarm in Protect | Protect type | Model |
+| --- | --- | --- |
+| Speech | `alrmSpeak` | Silero VAD, confirmed by YAMNet |
+| Barking | `alrmBark` | YAMNet |
+| Baby crying | `alrmBabyCry` | YAMNet |
+| Smoke alarm | `alrmSmoke` | YAMNet |
+| CO alarm | `alrmCmonx` | YAMNet |
+| Siren | `alrmSiren` | YAMNet |
+| Burglar or car alarm | `alrmBurglar` | YAMNet |
+| Car horn | `alrmCarHorn` | YAMNet |
+| Glass break | `alrmGlassBreak` | YAMNet |
+
+How it works:
+
+- When Protect enables any audio alarm for a camera, Keystone starts one shared audio-only FFmpeg decoder (16 kHz mono PCM) for that camera.
+- **Silero VAD** (MIT, about 2 MB) loads only if Speech (`alrmSpeak`) is enabled. It runs as one shared ONNX session with per-camera state. Speech detection also unlocks Protect's native Speech-to-Text for audio-capable paired cameras.
+- **Google YAMNet** (Apache-2.0, about 16 MB) loads for the other 8 alarms. It also checks Silero VAD speech candidates on demand, rejecting bird calls, animal vocalizations and wind, while `audio_vad_yamnet_verify: true`.
+- Both models are pinned and SHA-256 verified, and download on first use.
+- A per-camera tracker handles overlapping alarms, so several alarms can be active at once.
+- Cameras that list an audio track but send no audio back off quietly (30 s, then 60 s).
+- If the audio header doesn't arrive within `aiport.flv_audio_header_timeout` (default 15 s) at startup, the relay continues with video only and retries audio on later reconnects.
+
+### Tuning [#smart-audio-tuning]
+
+Tune speech detection with the `aiport.audio_vad_*` settings and the other 8 alarms with `aiport.audio_alarms_*`. Disable either with `audio_vad_enabled: false` or `audio_alarms_enabled: false`.
+
+```yaml title="config.yaml"
+aiport:
+  # Speech (alrmSpeak) with Silero VAD
+  audio_vad_enabled: true
+  audio_vad_model_dir: ""           # Defaults to <state_dir>/models/silero-vad
+  audio_vad_auto_download: true     # Fetch the pinned, SHA-256-verified model on first use
+  audio_vad_threads: 1              # One shared ONNX session for all cameras
+  audio_vad_threshold: 0.55         # Speech probability needed to start (and keep, minus 0.15) an event
+  audio_vad_min_speech_ms: 600      # Sustained speech before "enter" (start time is backdated by this)
+  audio_vad_hangover_ms: 2000       # Silence that ends a speech event
+  audio_vad_max_event_seconds: 90   # Split very long conversations into separate events
+  audio_vad_min_dbfs: -45.0         # Noise-floor gate (dBFS; -90 disables) skipping quiet mic hiss
+  audio_vad_yamnet_verify: true     # Confirm Silero VAD candidates with YAMNet (rejects birds/animals/wind)
+  audio_vad_yamnet_threshold: 0.20  # Minimum YAMNet human-speech score required to confirm alrmSpeak
+  # The other 8 alarms with YAMNet
+  audio_alarms_enabled: true
+  audio_alarms_model_dir: ""        # Defaults to <state_dir>/models/yamnet
+  audio_alarms_auto_download: true  # Fetch the pinned, SHA-256-verified model on first use
+  audio_alarms_threads: 1           # One shared ONNX session for all cameras
+  audio_alarms_threshold: 0.35      # Baseline alarm score threshold (per-alarm rules adjust for CO/horn/glass)
+  audio_alarms_hop_ms: 480          # Sliding hop (ms) across the 975 ms YAMNet window
+  audio_alarms_hangover_ms: 3500    # Quiet time before ending an active alarm event
+  audio_alarms_cooldown_ms: 5000    # Per-alarm cooldown after an event closes
+  audio_alarms_max_event_seconds: 90
+  audio_alarms_min_dbfs: -42.0      # Noise-floor gate (dBFS; -90 disables) skipping silent YAMNet windows
+  flv_audio_header_timeout: 15      # Initial audio header wait (2–120 s) before video-only fallback (retried on reconnect)
+```
+
+The values above are the defaults. [`aiport`](/docs/reference/configuration/aiport/#aiport) in the configuration reference lists every AI Port setting.

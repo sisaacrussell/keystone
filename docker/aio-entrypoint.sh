@@ -40,6 +40,20 @@ fi
 # libpq checks TLS files under HOME during the preflight as keystone.
 install -d -m 0700 -o keystone -g keystone "$KEYSTONE_STATE_DIR"
 
+# A CLI run via plain docker exec runs as root and can leave root-owned state behind.
+# Give it back to keystone. Files of other owners, the database and the config keep
+# their owners, even when they share a directory with the state. Never block startup.
+state_prunes=()
+for protected_path in "${PGDATA:-}" "$KEYSTONE_CONFIG"; do
+  [[ -e "$protected_path" ]] || continue
+  state_prunes+=(-samefile "$protected_path" -prune -o)
+done
+if repaired=$(find -P "$KEYSTONE_STATE_DIR" -mindepth 1 "${state_prunes[@]}" -uid 0 -print \
+  -execdir chown -h keystone:keystone {} + | wc -l) && (( repaired )); then
+  printf 'Gave %d root-owned files under %s back to the keystone user (left by a command run as root, such as docker exec)\n' \
+    "$repaired" "$KEYSTONE_STATE_DIR"
+fi
+
 if $external_postgres; then
   export KEYSTONE_POSTGRES_USER="${KEYSTONE_POSTGRES_USER:-keystone}"
   export KEYSTONE_POSTGRES_PORT="${KEYSTONE_POSTGRES_PORT:-5432}"
@@ -68,7 +82,7 @@ if [ ! -f "$KEYSTONE_CONFIG" ]; then
 fi
 
 if ! $external_postgres; then
-  trusted_peer_rules=$(python3 -I -m keystone.peer_networks)
+  trusted_peer_rules=$(python3 -I -m keystone.peer_networks --config "$KEYSTONE_CONFIG")
   install -d -m 0700 -o postgres -g postgres "$PGDATA"
   install -d -m 0755 -o postgres -g postgres "$SOCKET_DIR"
 

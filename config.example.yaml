@@ -1,5 +1,8 @@
 # Keystone — Open-Source Local AI Key for UniFi Protect
 # Copy to config.yaml and edit controller.host + vision.base_url.
+# KEYSTONE_* environment variables from container templates, Compose files, and
+# the Home Assistant app override this file. keystone run logs each override at startup.
+# Keystone ignores unknown YAML settings and logs a warning with the full dotted key.
 
 state_dir: /state
 log_level: INFO
@@ -20,6 +23,7 @@ device:
   hostname: keystone
   mgmt_port: 8080
   discovery_enabled: true
+  # discovery_controller_port: 0    # Temporary Protect UDP port for cross-VLAN adoption (0 disables)
   username: ubnt
   password: ubnt                    # Initial adoption password (Protect rotates it on adoption)
   sync_postgres_password: false     # Sync rotated password to PostgreSQL 'unifi-protect' role (for Find Anything)
@@ -36,8 +40,15 @@ aiport:
   detector_threads: 2
   detect_fps: 1.0
   # camera_clock: ALL                # Experimental: ALL or one camera device ID
+  camera_motion_events: "off"       # Set to auto to use a verified ONVIF camera after its first active alarm
+  # onvif_motion_sources: {}        # Optional trusted Events URLs by paired camera MAC (see README)
   analyze_max_width: 960            # Analyzer frame width cap (never upscales, min 320); 640 saves CPU on small hosts
-  snapshot_max_width: 1920          # Width snapshots are cropped from (never upscales); at or below analyze_max_width (or 0), analyzer frames are used
+  # Width cap for snapshot JPEGs used for thumbnails and face scans (never upscales).
+  # Use 0 or a width of at least 320. Only widths above analyze_max_width enable the extra JPEG.
+  snapshot_max_width: 1920
+  motion_crops: 0                   # Snapshot-resolution crops scanned per frame around compact foreground motion, e.g. 1 (0 = off, max 4)
+  motion_crop_types: [animal]       # Protect object types kept from motion crops (animal, person, vehicle)
+  motion_crop_clip_animals: true    # Also classify small unexplained foreground-motion blobs with shared CLIP (catches squirrels/wildlife COCO misses)
   confidence_threshold: 0.55        # Minimum YOLOX score (0.55 reduces IR-night foliage/shadow false positives)
   stationary_timeout_seconds: 12.0  # People and animals that have moved can pause for twice this long
   # Optional: keep an event open after everything leaves view, for a return in the same colors at the
@@ -45,6 +56,7 @@ aiport:
   # that passes below the camera. Similar clothes at the same entrance can be grouped together; under
   # infrared a return starts a new event. This delays finalization of every event that ends this way.
   reentry_seconds: 0
+  thumbnail_priority: [person, animal, package, vehicle]  # Event thumbnail type order ([] = confidence-based ranking)
   # Speech detection (Protect alrmSpeak / EventSmartAudio) with the ~2 MB MIT Silero VAD model.
   # Unlocks Protect's speech detection + native Speech-to-Text for audio-capable paired cameras.
   # Nothing runs (no audio ffmpeg, no model download) until Protect enables speech or audio alarm
@@ -74,6 +86,7 @@ aiport:
   audio_alarms_max_event_seconds: 90
   audio_alarms_min_dbfs: -42.0      # Noise-floor gate (dBFS; -90 disables) skipping silent YAMNet windows
   flv_audio_header_timeout: 15      # Initial FLV audio header wait (s) before video-only fallback (retried on reconnect)
+  substream_discovery: true         # Query ONVIF GetProfiles so Protect video2/video3 use the camera's H.264 substream
   # Optional second look at YOLOX animal candidates using the existing search CLIP encoder.
   animal_clip_verify: false
   animal_clip_min_margin: -0.02     # Required best animal minus best look-alike cosine score
@@ -96,16 +109,45 @@ aiport:
   package_threads: 2                # Shared ONNX CPU threads for D-FINE package inference
 
 vision:
-  provider: ollama                  # ollama | openai | openai-compatible | anthropic | disabled
+  provider: ollama                  # ollama | openai | openai-compatible | anthropic | openvino | disabled
   base_url: http://192.0.2.20:11434 # Address of your Ollama server (or http://127.0.0.1:11434 if local)
   model: qwen3.5:9b                 # Any vision-capable model (e.g. qwen3.5:9b, qwen3.5:4b, gpt-4o)
   language: ""                      # Caption and AI Summary language (e.g. French). Empty, English, or en uses the default.
                                     # Override with KEYSTONE_VISION_LANGUAGE. Structured fields stay English.
+  # provider: openvino runs a built-in Qwen3-VL model inside Keystone (no server, no base_url).
+  # Set model to qwen3-vl-2b (1.8 GB), qwen3-vl-4b (3.1 GB, default) or qwen3-vl-8b (5.5 GB), or a
+  # folder exported with optimum-cli. Needs the openvino extra (Intel image / KEYSTONE_ACCEL=intel).
+  # device: ""                      # openvino only: GPU | CPU | AUTO:GPU,CPU ("" = acceleration.openvino_device)
+  # model_dir: ""                   # openvino only: default <state_dir>/models/vision
+  # auto_download: true             # openvino only: download the pinned model on first use
   # For oMLX, LM Studio, or another OpenAI-compatible server, set provider to openai-compatible,
   # use its API base URL (e.g. http://192.0.2.20:1234/v1), and set model to the served model ID.
+  # A bare host defaults to /v1. Include the full API path for gateways with a prefix.
   # api_key: "${MY_VISION_KEY}"       # Supply this variable in the service environment if auth is required
+  #
+  # Gemini Developer API example (set provider to openai-compatible):
+  # base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+  # model: gemini-3.1-flash-lite
+  # api_key: "${GEMINI_API_KEY}"
+  #
   # multimodal_content_order: text-first  # text-first (default) | image-first
   # structured_output: json_object       # json_object (default) | json_schema | none
+  # custom_prompt replaces DEFAULT_SYSTEM_PROMPT in src/keystone/vlm.py for event
+  # captions. Start with that prompt and keep its JSON output instructions, from
+  # "Return ONLY compact single-line JSON" through Schema, subjects, vehicle_interaction,
+  # and attributes. Captions and tags depend on those fields even when the backend
+  # offers structured output. On-demand AI Summaries use a separate fixed prompt.
+  # custom_prompt: |-
+  #   Analyze security camera frames. Return ONLY compact single-line JSON (no markdown).
+  #   Compare chronological frames. Describe changes in vehicle position as motion.
+  #   Say parked only if stationary across all frames. Mention occupants only if visible.
+  #   Never call a moving vehicle empty or infer absence through windows or panels.
+  #   Describe the visible action in one sentence. Name local carriers such as
+  #   Royal Mail or DPD when their markings are visible.
+  #   Schema: {"description":"<=22 word sentence","tags":["lowercase"],"subjects":["person"|"vehicle"|"animal"|"package"],"animals":["species"],"vehicle_interaction":"none"|"passing"|"occupant","attributes":{}}
+  #   subjects: classes in description ([] if empty). animals: visible species ([] if none).
+  #   vehicle_interaction for people: occupant (visible in/entering/exiting), passing (near vehicle), else none.
+  #   attributes (vehicle_color, vehicle_make, vehicle_type, clothing, accessories, carrier): omit empty keys.
   # extra_body:                     # Optional request fields for openai and openai-compatible
   #   reasoning_effort: "none"      # Disable reasoning on servers that support it
   #   chat_template_kwargs: {enable_thinking: false}  # On servers that support this option
@@ -118,7 +160,7 @@ vision:
   num_ctx: 4096
   max_image_side: 960
   max_frames: 3
-  frame_layout: separate            # separate (default) | strip (1 labeled tiled image) | hybrid (motion strip + full-res keyframe)
+  frame_layout: separate            # Prefer separate for motion. Other options: strip (one image), hybrid (tiles + keyframe).
   max_concurrency: 1                # Shared model slots. AI Summaries can interrupt an event caption's model request, which is then retried.
   process_past_deadline: true       # Finish late video and image event captions for local history
   # caption_object_types: [person, animal]  # Caption events with at least one listed type. Empty allows all events.
@@ -135,7 +177,7 @@ acceleration:
   enabled: true                     # Set false for CPU inference and software video decode
   provider: auto                    # auto | cpu | openvino | coreml | cuda | migraphx (CUDA and MIGraphX require an explicit selection)
   cpu_models: []                    # Optional model labels from /api/status inference, e.g. ["face:w600k_r50"]
-  openvino_device: "AUTO:GPU,CPU"   # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU (use GPU directly on Intel xe GPUs with OpenVINO 2025.4)
+  openvino_device: "AUTO:GPU,CPU"   # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU (Keystone drops CPU from AUTO lists)
   # openvino_cache_dir: /state/ov_cache  # Defaults to <state_dir>/ov_cache (persists compiled GPU/NPU blobs)
   openvino_precision: FP16          # FP16 | FP32 | ACCURACY (applied on GPU/NPU; omitted on CPU)
   openvino_gpu_large_allocations: true  # Sets GPU_ENABLE_LARGE_ALLOCATIONS=YES to avoid Intel xe CCS CAT errors from NEO USM pooling
@@ -145,7 +187,11 @@ acceleration:
   migraphx_precision: FP32          # FP32 | FP16 (AMD MIGraphX)
   # migraphx_cache_dir: /state/migraphx_cache  # Compiled MIGraphX programs, defaults to <state_dir>/migraphx_cache
   ffmpeg_hwaccel: auto              # none | auto | vaapi | videotoolbox (AI Port analyzer decode)
-  ffmpeg_device: /dev/dri/renderD128 # VA-API only
+  # Unavailable vaapi/videotoolbox warns at AI Port startup. auto falls back silently.
+  ffmpeg_device: /dev/dri/renderD128 # VA-API decoding and encoding
+  ffmpeg_transcode: auto            # auto | none | vaapi (AI Port H.265 relay)
+  ffmpeg_transcode_rc_mode: bitrate  # bitrate | cqp
+  ffmpeg_transcode_qp: 26            # 1–51, used only with cqp
   # If the GPU context is lost (e.g. an Intel xe engine reset), every GPU model keeps failing until
   # Keystone restarts. With this on, Keystone exits (code 75) so systemd Restart=on-failure or the
   # Docker restart policy brings it back with a fresh GPU context.
@@ -153,9 +199,14 @@ acceleration:
   gpu_loss_max_restarts: 3          # after this many GPU-loss restarts...
   gpu_loss_window_minutes: 30       # ...within this window, start on the CPU instead (no restart loop)
 
-# Optional per-camera spatial hints (keyed by UniFi Protect camera ID).
-# Helps the vision model tell entering vs. exiting, toward vs. away from the house, or passing street traffic.
+# Optional per-camera hints and overrides (keyed by UniFi Protect camera ID, or paired AI Port camera MAC).
+# Hints help the vision model tell entering vs. exiting, toward vs. away from the house, or passing street traffic.
 # Find camera IDs in the Keystone status dashboard or Protect URLs.
+# face_scan_rotations (default: [], off) runs extra full-frame face-detector passes at the listed
+# clockwise angles (-180..180, up to 4) for ceiling-corner or tilted cameras where faces appear
+# sideways in the frame. Multiples of 90 use lossless transposes. Boxes and landmarks are mapped
+# back into original coordinates before NMS and alignment; person detection and Protect coordinates
+# stay unchanged. Cameras without face_scan_rotations pay zero extra cost.
 # cameras:
 #   cam_driveway_gate:
 #     name: Driveway Gate
@@ -163,6 +214,9 @@ acceleration:
 #   cam_front_yard:
 #     name: Front Yard
 #     hint: "House is on the left/foreground; uphill driveway at top-center leads away from the house toward the gate."
+#   cam_ceiling_corner:
+#     name: Ceiling Corner
+#     face_scan_rotations: [90]       # Extra clockwise face-scan angle(s) in degrees; default [] (off)
 
 # Optional known vehicle license-plate mapping (normalized uppercase plate -> friendly description).
 # Protect LPR forwards raw plate strings without console vehicle names; mapped plates appear naturally in captions.
@@ -172,9 +226,10 @@ acceleration:
 embeddings:
   enabled: true
   backend: clip                     # clip (768-dim CLIP ViT-L/14 ONNX) | ollama (nomic-embed-text)
-  auto_download: true               # Downloads Xenova/clip-vit-large-patch14 ONNX weights once
-  quantization: fp32                # fp32 | int8 (recommended for 2-4 GiB hosts, ~1.2 GB less RAM) | fp16 (GPU EPs only)
-  # coreai_vision_model: /path/to/image_encoder.aimodel  # Optional, macOS 27+ Apple Silicon, default fp32 CLIP
+  model: openai-vit-l-14            # Use laion-vit-l-14 for Built-in AI Controller compatibility
+  auto_download: true               # Downloads the selected profile's ONNX weights once
+  quantization: fp32                # Required for LAION. OpenAI also supports int8 (low RAM) and fp16 (GPU).
+  # coreai_vision_model: /path/to/image_encoder.aimodel  # Optional, macOS 27+ Apple Silicon, OpenAI fp32 only
   # coreai_python: /path/to/venv/bin/python             # Optional for Homebrew, installed with coreai-core
   lazy_text_model: true             # Load the CLIP text encoder on the first Find Anything / reverify query
   # Find Anything uses lexical tag matching while an uncached semantic tag index builds in the background.
@@ -184,9 +239,24 @@ embeddings:
   # events recorded before Keystone was adopted. Protect then sends historical events in batches
   # of up to 50; this can take hours on large NVRs. Live events always run first.
   retroactive_processing: false
-  retroactive_max_queued: 32        # Retroactive events held at once (separate from max_queue_size)
+  retroactive_max_queued: 50        # Holds one full Protect batch at idle (separate from max_queue_size)
   retroactive_batch_delay_ms: 0     # Pause after each retroactive event (e.g. 200 on low-power hosts)
   max_objects_per_event: 8
+
+# Find Anything query language. Set language: nl, de, fr or ru and translation.enabled: true for
+# offline Dutch, German, French or Russian.
+search:
+  language: en                # en | nl | de | fr | ru | auto
+  auto_default_language: en   # en | nl | de | fr | ru, used when auto has no clear match
+  translation:
+    enabled: false
+    backend: dictionary       # none | dictionary | ollama
+    fallback_to_original: true # Use the original visual text if Ollama fails
+    timeout_seconds: 5
+    cache_size: 256            # 0 disables the Ollama translation cache
+    ollama:
+      base_url: ""             # Reuse vision.base_url for Ollama vision, otherwise http://127.0.0.1:11434
+      model: ""                # Reuse vision.model for Ollama vision, or specify an installed model
 
 # Optional local face recognition. Disabled by default.
 # Gallery layout: <gallery_dir>/<Person Name>/*.jpg|png|webp (5-10 clear photos each; chmod 700).
@@ -200,7 +270,7 @@ faces:
   recognizer: w600k_r50             # w600k_r50 | w600k_mbf | sface
   threads: 2
   min_det_score: 0.6
-  min_face_px: 40                   # Faces smaller than this (short side, px) are never matched
+  min_face_px: 40                   # Minimum short side of a face, in pixels of the scanned image
   min_similarity: 0.45              # Conservative: strangers should score well below this
   min_margin: 0.10                  # Required gap over the second-best person
   propagate: true                   # Carry recognized names across cameras (person CLIP + companion-object continuity)
@@ -242,13 +312,16 @@ stt:
   threads: 2
   # base_url: http://gpu-box:8000/v1        # openai backend (speaches, whisper.cpp server, OpenAI…)
   # api_key: ""
+  window_seconds: 0                 # openai only: 0 uses native timestamps, 1–30 uses voiced windows
   timeout_seconds: 90
   max_audio_seconds: 120
 
 # Native UniFi Protect License Plate Recognition (local YOLOX plate detector + fast-plate-ocr).
 # AI Key: advertises supportLicensePlateRecognition, so Legacy Camera Enhancement -> License Plate
-# Recognition works for older G4/G5 cameras (plates land on the vehicle detection and in
-# "Known Vehicles"). AI Port: advertises "licensePlate" for paired ONVIF/Nest cameras. Both share
+# Recognition works for older G4/G5 cameras. Plate text and "Known Vehicles" grouping attach to
+# a vehicle detection Protect already has for that tracker. Without one (e.g. a parked car in a
+# person event), Protect shows a license-plate crop with its confidence only.
+# AI Port: advertises "licensePlate" for paired ONVIF/Nest cameras. Both share
 # one ~25 MB model set (Apache-2.0 detector + MIT OCR), downloaded once and SHA-256 verified.
 # Recognized plates are also mapped through `vehicles:` above so captions can say "Alice's sedan".
 lpr:
@@ -265,6 +338,17 @@ lpr:
   max_plate_chars: 10
   min_plate_px: 24                  # Ignore plates whose short side is smaller (source pixels)
   max_frames: 6                     # Vehicle frames scanned per AI Key event
+  stationary_cooldown_seconds: 3600 # Suppress same-position repeats per AI Key camera, near-identical reads included (0 disables)
+  plate_formats: [us]               # Fix look-alikes (0/O, 1/I, 8/B ...) for these plate formats: us, de.
+                                    # A plate the OCR assigns to a country only uses that country's format.
+                                    # With no clear country, every listed format applies, but a fix then
+                                    # needs support from other reads or beam alternatives.
+  reader: local                     # local | openai (AI Key only; local OCR still runs)
+  openai_base_url: https://api.openai.com/v1
+  openai_model: ""                  # Vision model, required when the OpenAI reader is enabled
+  openai_api_key: ""                # Or set KEYSTONE_LPR_OPENAI_API_KEY
+  openai_max_crops: 3               # Crops per plate per eligible AI Key event
+  openai_timeout_seconds: 20.0      # Timeout per request
 
 notifier:
   webhook_url: ""                   # Optional HTTP webhook receiving rich JSON captions + tags

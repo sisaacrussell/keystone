@@ -6,11 +6,11 @@
     scripts/release.py --release-body         # print the GitHub release body for the version
 
 APP_VERSION in src/keystone/brand.py is the only copy of the version that people edit, and
-pyproject.toml reads it from there. The README installer examples, Home Assistant app config, and
-dashboard test fixture need their own literal copies, so this script writes them, and
-tests/test_release.py fails when they drift. After the release pull request merges, the
-Release workflow tags the commit and publishes the CHANGELOG.md section as the GitHub release,
-followed by the list of published images.
+pyproject.toml reads it from there. The installer examples on the docs site's Proxmox and Linux
+page, the Home Assistant app config, and the dashboard test fixture need their own literal
+copies, so this script writes them, and tests/test_release.py fails when they drift. After the
+release pull request merges, the Release workflow tags the commit and publishes the CHANGELOG.md
+section as the GitHub release, followed by the list of published images.
 """
 
 from __future__ import annotations
@@ -26,10 +26,11 @@ CHANGELOG = Path("CHANGELOG.md")
 HA_CONFIG = Path("home-assistant/keystone/config.yaml")
 HA_CHANGELOG = Path("home-assistant/keystone/CHANGELOG.md")
 DEMO_FIXTURE = Path("web/src/test/fixtures/demo.json")
-README = Path("README.md")
-VERSIONED_FILES = (BRAND, CHANGELOG, HA_CONFIG, HA_CHANGELOG, DEMO_FIXTURE, README)
+INSTALL_DOCS = Path("docs/content/docs/install/proxmox-linux.mdx")
+VERSIONED_FILES = (BRAND, CHANGELOG, HA_CONFIG, HA_CHANGELOG, DEMO_FIXTURE, INSTALL_DOCS)
 
 RELEASES = "https://github.com/seeARMS/keystone/releases"
+SUPPORT_URL = "https://keystone.armstr.ng/support/"
 NOTES_PLACEHOLDER = "<!-- Write the release notes for this version here. -->"
 _APP_VERSION = re.compile(r'^APP_VERSION = "([^"]*)"$', re.M)
 
@@ -52,14 +53,15 @@ def release_notes(version: str, root: Path = ROOT) -> str:
 
 
 def release_body(version: str, root: Path = ROOT) -> str:
-    """Return the GitHub release body: the release notes, then the published image tags."""
+    """Return the GitHub release body: the release notes, the published image tags, then a support link."""
     minor = version.rsplit(".", 1)[0]
     return (
         f"{release_notes(version, root)}\n\n"
         "Images for amd64 and arm64: `ghcr.io/seearms/keystone`, `keystone-postgres`, and `keystone-aio`, "
         f"tagged `:{version}`, `:{minor}`, and `:latest`. Intel GPU and NVIDIA CUDA variants of `keystone` and "
         f"`keystone-aio` for amd64 use the `-intel` and `-cuda` suffixes, for example `:{version}-intel` and "
-        f"`:{version}-cuda`."
+        f"`:{version}-cuda`.\n\n"
+        f"Keystone is free. If it's useful to you, you can [support it]({SUPPORT_URL}) with a tip or a GitHub sponsorship."
     )
 
 
@@ -75,7 +77,7 @@ def prepare(version: str, notes: str = "", root: Path = ROOT) -> None:
     _replace_line(root / HA_CONFIG, re.compile(r'^version: "[^"]*"$', re.M), f'version: "{version}"')
     _replace_line(root / DEMO_FIXTURE, re.compile(r'^  "version": "[^"]*",$', re.M), f'  "version": "{version}",')
     pin = re.compile(rf"^  release=v{re.escape(current)}$", re.M)
-    _replace_line(root / README, pin, f"  release=v{version}", count=2)
+    _replace_line(root / INSTALL_DOCS, pin, f"  release=v{version}", count=2)
     _add_section(root / CHANGELOG, version, notes.strip() or NOTES_PLACEHOLDER)
     _add_section(
         root / HA_CHANGELOG,

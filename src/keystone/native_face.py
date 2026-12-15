@@ -284,7 +284,7 @@ def build_face_track_attributes(
     linked_person_tracker_id: int | None = None,
     zones: Sequence[int] = (1,),
 ) -> dict[str, Any]:
-    """AI Port ``EventSmartDetect`` leave ``trackerIDAttrMap[str(face_tid)]`` (``attributeSchema``)."""
+    """Build the face's ``trackerIDAttrMap`` entry for an AI Port ``EventSmartDetect`` payload."""
     conf = max(1, min(99, round(face.score * 100)))
     entry: dict[str, Any] = {
         "trackerId": int(tracker_id),

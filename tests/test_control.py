@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
@@ -18,9 +19,15 @@ from cryptography.hazmat.primitives import serialization
 
 from keystone.app import KeystoneRuntime
 from keystone.auth import hash_password_sync
-from keystone.config import Config
+from keystone.config import (
+    UBIQUITI_MAC_PREFIXES,
+    Config,
+    generate_unicast_mac,
+    is_ubiquiti_mac,
+)
 from keystone.control import CommandError, ControlService, DeviceStateStore
 from keystone.discovery import DISCOVERY_MCAST_GROUP, DiscoveryService, DiscoveryTarget
+from keystone.postgres import terminate_psql
 from keystone.tls import (
     build_client_ssl_context,
     build_server_ssl_context,
@@ -950,6 +957,53 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
 
 
 @pytest.mark.parametrize(
+    ("enabled", "native_protect"),
+    [(True, True), (False, True), (True, False)],
+    ids=["ai-key-uploads", "disabled", "captions-only"],
+)
+async def test_protect_lpr_logs_transitions_only_for_ai_key_uploads(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, enabled: bool, native_protect: bool
+):
+    cfg = Config(state_dir=tmp_path / "state").resolve_defaults()
+    cfg.lpr.enabled = enabled
+    cfg.lpr.native_protect = native_protect
+    ctrl = ControlService(
+        cfg,
+        DeviceStateStore(cfg.state_dir),
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    caplog.set_level("INFO", logger="keystone.control")
+
+    warning = ("WARNING", "Protect reports License Plate Recognition disabled (enableLprRecognize=false)")
+    recovery = ("INFO", "Protect enabled License Plate Recognition (enableLprRecognize=true)")
+    for value, expected in (
+        (True, None),
+        (False, warning),
+        (False, None),
+        (True, recovery),
+        (True, None),
+        (False, warning),
+    ):
+        caplog.clear()
+        push = {"enableLprRecognize": value}
+        assert await ctrl._dispatch_command("changeAiInferAgentSettings", push) == push
+        records = [
+            record for record in caplog.records
+            if record.name == "keystone.control" and "License Plate Recognition" in record.message
+        ]
+        if expected is None or not (enabled and native_protect):
+            assert not records
+        else:
+            level, message = expected
+            assert len(records) == 1
+            assert records[0].levelname == level
+            assert records[0].message.startswith(message)
+
+
+@pytest.mark.parametrize(
     ("platform", "load1", "memory_reading", "expected_cpu", "expected_memory"),
     [
         pytest.param("linux", 1.23456, (300, 133), 0.3086, 0.5567, id="linux-fractions"),
@@ -1344,7 +1398,7 @@ async def test_cancelled_pg_sync_terminates_process(
     script = tmp_path / "slow_psql.py"
     script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
     monkeypatch.setattr(
-        ctrl, "_build_psql_command", lambda *a, **kw: ([sys.executable, str(script)], None)
+        "keystone.control.build_psql_command", lambda *a, **kw: ([sys.executable, str(script)], None)
     )
     procs: list[asyncio.subprocess.Process] = []
     real_exec = asyncio.create_subprocess_exec
@@ -1639,7 +1693,7 @@ async def test_terminate_process_kills_after_caller_cancellation():
             return 0
 
     proc = _FakeProc()
-    task = asyncio.create_task(ControlService._terminate_process(proc))  # type: ignore[arg-type]
+    task = asyncio.create_task(terminate_psql(proc))  # type: ignore[arg-type]
     await asyncio.sleep(0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -1689,6 +1743,7 @@ async def test_app_stop_orders_control_before_search():
 
     fake = SimpleNamespace(
         discovery=None,
+        search_db=SimpleNamespace(stop=AsyncMock()),
         aiport=None,
         control=_Closable("control"),
         search=_Closable("search"),
@@ -1723,6 +1778,7 @@ async def test_app_stop_retains_aiport_on_incomplete_retirement():
 
     fake = SimpleNamespace(
         discovery=None,
+        search_db=SimpleNamespace(stop=AsyncMock()),
         aiport=_AiPort(),
         control=None,
         search=None,
@@ -1739,3 +1795,228 @@ async def test_app_stop_retains_aiport_on_incomplete_retirement():
     await KeystoneRuntime.stop(fake)  # type: ignore[arg-type]
     assert fake.aiport is not None
     assert order[0] == "aiport"
+
+
+def _make_pg_sync_control(tmp_path: Path) -> ControlService:
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    return ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+
+
+async def test_sync_postgres_password_uses_set_role_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ctrl = _make_pg_sync_control(tmp_path)
+    run_sql = AsyncMock(return_value=(0, ""))
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
+
+    await ctrl._sync_postgres_password("pa'ss")
+
+    assert run_sql.await_count == 1
+    sql = run_sql.await_args_list[0].args[2]
+    assert "\\set VERBOSITY verbose\n" in sql
+    assert 'SET ROLE "unifi-protect";\n' in sql
+    assert "ALTER ROLE \"unifi-protect\" WITH PASSWORD 'pa''ss';\n" in sql
+    assert sql.endswith("RESET ROLE;\n")
+
+
+async def test_sync_postgres_password_falls_back_on_sqlstate_42501(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ctrl = _make_pg_sync_control(tmp_path)
+    run_sql = AsyncMock(
+        side_effect=[
+            (1, 'ERROR:  42501: permission denied to set role "unifi-protect"\nLOCATION: guc.c'),
+            (0, ""),
+        ]
+    )
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
+
+    await ctrl._sync_postgres_password("rotated-secret")
+
+    assert run_sql.await_count == 2
+    assert 'SET ROLE "unifi-protect";\n' in run_sql.await_args_list[0].args[2]
+    assert (
+        run_sql.await_args_list[1].args[2]
+        == "ALTER ROLE \"unifi-protect\" WITH PASSWORD 'rotated-secret';\n"
+    )
+
+
+async def test_sync_postgres_password_does_not_retry_non_permission_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ctrl = _make_pg_sync_control(tmp_path)
+    run_sql = AsyncMock(
+        return_value=(2, "psql: error: connection to server failed: Connection refused")
+    )
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
+
+    with pytest.raises(CommandError, match="exited 2"):
+        await ctrl._sync_postgres_password("secret-pw")
+
+    assert run_sql.await_count == 1
+
+
+async def test_sync_postgres_password_raises_and_redacts_when_both_paths_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    ctrl = _make_pg_sync_control(tmp_path)
+    secret = "s'ecret-999"
+    run_sql = AsyncMock(
+        side_effect=[
+            (1, 'ERROR:  42501: permission denied to set role "unifi-protect"'),
+            (1, f"ERROR:  permission denied for ALTER ROLE 's''ecret-999' ({secret})"),
+        ]
+    )
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
+
+    with caplog.at_level("WARNING"), pytest.raises(CommandError, match="exited 1"):
+        await ctrl._sync_postgres_password(secret)
+
+    assert run_sql.await_count == 2
+    assert secret not in caplog.text
+    assert "s''ecret-999" not in caplog.text
+    assert "<redacted>" in caplog.text
+
+
+@pytest.mark.parametrize("with_aiport", [False, True])
+async def test_runtime_stop_closes_flv_before_management_cleanup_and_can_retry(with_aiport):
+    search = SimpleNamespace(stop=AsyncMock())
+    aiport = SimpleNamespace(close_flv_sinks=AsyncMock(), stop=AsyncMock(return_value=True)) if with_aiport else None
+    cleanup_entered = asyncio.Event()
+
+    async def hold_cleanup():
+        cleanup_entered.set()
+        await asyncio.Future()
+
+    runtime = SimpleNamespace(
+        discovery=None,
+        search_db=SimpleNamespace(stop=AsyncMock()),
+        aiport=aiport,
+        control=None,
+        search=search,
+        worker=None,
+        _mgmt_runner=SimpleNamespace(cleanup=hold_cleanup),
+        _web_runner=None,
+        enhancer=None,
+        vision=None,
+        embedder=SimpleNamespace(close=AsyncMock()),
+        stt=None,
+        notifier=SimpleNamespace(close=AsyncMock()),
+        history=SimpleNamespace(close=lambda: None),
+    )
+    stopped = asyncio.create_task(KeystoneRuntime.stop(runtime))  # type: ignore[arg-type]
+    await asyncio.wait_for(cleanup_entered.wait(), 1)
+    if aiport is not None:
+        aiport.close_flv_sinks.assert_awaited_once()
+        aiport.stop.assert_not_awaited()
+    stopped.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopped
+
+    # Retry even if cleanup failed, then ensure repeated stops cannot lose or stop search twice.
+    runtime._mgmt_runner.cleanup = AsyncMock()
+    retained = runtime.search is search
+    await KeystoneRuntime.stop(runtime)  # type: ignore[arg-type]
+    await KeystoneRuntime.stop(runtime)  # type: ignore[arg-type]
+    assert retained
+    search.stop.assert_awaited_once()
+    assert runtime.search is None
+    if aiport is not None:
+        assert aiport.close_flv_sinks.await_count == 2
+        aiport.stop.assert_awaited_once()
+        assert runtime.aiport is None
+
+
+def test_generate_unicast_mac_uses_ubiquiti_oui():
+    for _ in range(32):
+        mac = generate_unicast_mac()
+        assert len(mac) == 12
+        assert mac[:6] in UBIQUITI_MAC_PREFIXES
+        assert int(mac[:2], 16) & 1 == 0
+        assert is_ubiquiti_mac(mac) is True
+
+    # Protect clears the locally administered bit (0x02) before checking the OUI prefix.
+    assert is_ubiquiti_mac("96:2A:6F:11:22:33") is True
+    assert is_ubiquiti_mac("02:11:22:33:44:55") is False
+    assert is_ubiquiti_mac("not-a-mac") is False
+
+
+def test_device_state_store_migrates_unadopted_mac_and_clears_adoption_on_mac_change(tmp_path: Path):
+    # 1. Existing adopted non-Ubiquiti MAC is preserved (never silently breaks Protect < 7.4.118).
+    adopted_dir = tmp_path / "adopted"
+    adopted_dir.mkdir()
+    (adopted_dir / "device-state.json").write_text(
+        '{"mac": "021122334455", "adopted": true, "management": {"token": "tok"}}',
+        encoding="utf-8",
+    )
+    adopted_store = DeviceStateStore(adopted_dir)
+    assert adopted_store.mac == "021122334455"
+    assert adopted_store.adopted is True
+
+    # 2. Setting a different configured_mac automatically clears stale adoption state.
+    migrated = DeviceStateStore(adopted_dir, configured_mac="94:2A:6F:AA:BB:CC")
+    assert migrated.mac == "942A6FAABBCC"
+    assert migrated.adopted is False
+    assert "management" not in migrated.state
+    assert "credential" not in migrated.state
+
+    # 3. Unadopted non-Ubiquiti persisted MAC auto-upgrades to a Ubiquiti OUI on startup.
+    unadopted_dir = tmp_path / "unadopted"
+    unadopted_dir.mkdir()
+    (unadopted_dir / "device-state.json").write_text(
+        '{"mac": "FE0349112233", "adopted": false}',
+        encoding="utf-8",
+    )
+    upgraded = DeviceStateStore(unadopted_dir)
+    assert upgraded.mac != "FE0349112233"
+    assert is_ubiquiti_mac(upgraded.mac) is True
+    assert upgraded.adopted is False
+
+
+@pytest.mark.parametrize(
+    ("mac", "pinned", "expect_hint"),
+    [
+        ("FE0349112233", False, True),
+        ("FE0349112233", True, True),
+        ("942A6F112233", False, False),
+    ],
+)
+async def test_control_abnormal_1006_reports_protect_74118_hint_for_non_ubiquiti_mac(
+    tmp_path: Path,
+    mac: str,
+    pinned: bool,
+    expect_hint: bool,
+):
+    async def drop_socket(request: web.Request) -> web.StreamResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await asyncio.sleep(0.02)
+        if request.transport is not None:
+            request.transport.close()
+        return ws
+
+    async with _control_fixture(tmp_path, drop_socket) as (ctrl, cfg):
+        ctrl.store.state["mac"] = mac
+        ctrl.store.state["adopted"] = True
+        ctrl.store.save()
+        if pinned:
+            cfg.device.mac = mac
+        await ctrl.start()
+        await _wait_until(lambda: ctrl.last_error is not None)
+        assert "close_code=1006" in ctrl.last_error
+        if expect_hint:
+            assert "Protect 7.4.118+" in ctrl.last_error
+            assert "keystone reset-adoption --target aikey --yes" in ctrl.last_error
+            if pinned:
+                assert "device.mac=" in ctrl.last_error
+                assert "update device.mac to a Ubiquiti OUI MAC" in ctrl.last_error
+        else:
+            assert "Protect 7.4.118+" not in ctrl.last_error

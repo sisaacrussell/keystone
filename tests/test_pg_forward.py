@@ -97,6 +97,29 @@ def test_allowlist():
         assert not config.allows(peer)
 
 
+def test_allowlist_reads_trusted_peers_from_config_yaml(tmp_path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text("controller:\n  trusted_peers:\n    - 198.51.100.1\n    - 2001:db8::/64\n")
+    # Without explicit config_path, KEYSTONE_CONFIG in env is not silently parsed.
+    env_only = ForwardConfig.from_env({**ENV, CONTROLLER: "192.0.2.10", "KEYSTONE_CONFIG": str(cfg_path)})
+    assert list(map(str, env_only.allowed_networks)) == ["192.0.2.10/32"]
+
+    config = ForwardConfig.from_env(
+        {**ENV, CONTROLLER: "192.0.2.10"},
+        config_path=cfg_path,
+    )
+    assert list(map(str, config.allowed_networks)) == [
+        "192.0.2.10/32",
+        "198.51.100.1/32",
+        "2001:db8::/64",
+    ]
+    override = ForwardConfig.from_env(
+        {**ENV, CONTROLLER: "192.0.2.10", TRUSTED: "198.51.100.9"},
+        config_path=cfg_path,
+    )
+    assert list(map(str, override.allowed_networks)) == ["192.0.2.10/32", "198.51.100.9/32"]
+
+
 @asynccontextmanager
 async def connect(port, host="127.0.0.1"):
     async with asyncio.timeout(3):

@@ -32,9 +32,10 @@ from typing import NamedTuple
 KEYSTONE_ID = "10001"  # UID and GID of the keystone user in the image
 DRI_DIR = Path("/dev/dri")
 RAW_BASE_URL = "https://raw.githubusercontent.com/seeARMS/keystone"
-COMPOSE_FILENAMES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+# In Docker Compose's own lookup order, so the file named in a printed command is the one `up` would use.
+COMPOSE_FILENAMES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 
-VISION_PROVIDERS = ("ollama", "openai-compatible", "openai", "anthropic", "disabled")
+VISION_PROVIDERS = ("ollama", "openai-compatible", "openai", "anthropic", "openvino", "disabled")
 CLOUD_BASE_URLS = {
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com/v1",
@@ -43,7 +44,14 @@ DEFAULT_MODELS = {
     "ollama": "qwen3.5:9b",
     "openai": "gpt-4o-mini",
     "anthropic": "claude-haiku-4-5",
+    "openvino": "qwen3-vl-4b",  # built-in model: qwen3-vl-2b | qwen3-vl-4b | qwen3-vl-8b
 }
+INTEL_COMPOSE_FILE = "docker-compose.intel.yml"
+OPENVINO_CPU_COMPOSE_FILE = "docker-compose.openvino-cpu.yml"  # the -intel image without /dev/dri
+OPENVINO_NOTE = (
+    "  The built-in caption model runs in the -intel image, on the Intel GPU when the host has one;\n"
+    "  the first caption downloads the model (1.8-5.5 GB) into the state volume."
+)
 OPTIONAL_FEATURES = (
     (
         "stt",
@@ -281,6 +289,8 @@ def resolve_vision(environ: Mapping[str, str]) -> tuple[VisionChoice, bool]:
             )
         if raw_provider == "disabled":
             return VisionChoice(provider="disabled"), False
+        if raw_provider == "openvino":
+            return VisionChoice(provider="openvino", model=model or DEFAULT_MODELS["openvino"]), False
         if raw_provider in CLOUD_BASE_URLS:
             if not api_key:
                 raise SystemExit(
@@ -315,6 +325,7 @@ def resolve_vision(environ: Mapping[str, str]) -> tuple[VisionChoice, bool]:
     print("  3) OpenAI API (cloud)")
     print("  4) Anthropic API (cloud)")
     print("  5) Skip for now (Find Anything search still works without descriptions)")
+    print("  Or type openvino for the built-in model on this machine (Intel GPU or CPU, no server).")
     choice, eof = _prompt_line("Vision provider [1-5, default 1]: ")
     if eof:
         return VisionChoice(provider="disabled"), True
@@ -335,6 +346,7 @@ def resolve_vision(environ: Mapping[str, str]) -> tuple[VisionChoice, bool]:
         "openai": "openai",
         "4": "anthropic",
         "anthropic": "anthropic",
+        "openvino": "openvino",
         "5": "disabled",
         "skip": "disabled",
         "disabled": "disabled",
@@ -345,6 +357,13 @@ def resolve_vision(environ: Mapping[str, str]) -> tuple[VisionChoice, bool]:
         raise SystemExit("Enter 1-5 to choose a vision provider (or 5 to skip descriptions).")
     if provider == "disabled":
         return VisionChoice(provider="disabled"), False
+
+    if provider == "openvino":
+        model, eof = _prompt_line("  Model size [2b / 4b / 8b, default 4b]: ")
+        size = (model or "4b").strip().lower()
+        if size not in {"2b", "4b", "8b"}:
+            raise SystemExit("Enter 2b, 4b or 8b for the built-in model size.")
+        return VisionChoice(provider="openvino", model=f"qwen3-vl-{size}"), eof
 
     if provider == "ollama":
         url, eof = _prompt_line(
@@ -514,7 +533,7 @@ def print_summary(
     written_model: str | None = None,
     web_bind_host: str = "127.0.0.1",
     web_port: str = "8088",
-    compose_cmd: str = "docker compose",
+    start_cmd: str = "docker compose up -d",
     warn_aiport_port_conflict: bool = False,
 ) -> None:
     vision_on = vision.provider != "disabled"
@@ -563,6 +582,8 @@ def print_summary(
         mark = "✓" if enabled else "✗"
         note = on_note if enabled else off_note
         print(f"  {mark} {name:<28}({note})")
+    if vision.provider == "openvino":
+        print(OPENVINO_NOTE)
 
     if warn_aiport_port_conflict:
         print("\nWarning: TCP port 443 is already in use on this host.")
@@ -578,7 +599,7 @@ def print_summary(
         intel.append("Speech-to-Text")
 
     print("\nNext steps:")
-    print(f"  1. Start Keystone: {compose_cmd} up -d")
+    print(f"  1. Start Keystone: {start_cmd}")
     print('  2. In UniFi Protect → UniFi Devices, adopt the AI Key "keystone" (ubnt / ubnt).')
     if features.get("aiport"):
         print("     Also adopt the AI Port and pair your ONVIF / legacy UniFi cameras to it.")
@@ -610,6 +631,20 @@ def print_summary(
         print(f"  {step}. Status dashboard: http://<host-ip>:{web_port} (exposed on LAN without login).")
     else:
         print(f"  {step}. Status dashboard: http://{host_disp}:{web_port} (no login).")
+
+
+def start_command(compose_cmd: str, base_file: str, override: str | None) -> str:
+    """The `up` command, with ``override`` (if any) on top of the base file."""
+    if override:
+        return f"{compose_cmd} -f {base_file} -f {override} up -d"
+    return f"{compose_cmd} up -d"
+
+
+def fetch_compose_file(work_dir: Path, name: str) -> None:
+    path = work_dir / name
+    if path.is_symlink() or path.exists():
+        raise SystemExit(f"Setup requires a regular local path for {name}.")
+    create_file(path, fetch_repo_file(name), mode=0o644)
 
 
 def main(target: Path | None = None) -> None:
@@ -675,11 +710,22 @@ def main(target: Path | None = None) -> None:
         create_file(config, contents)
         created = (vision, features, written_model, web_bind_host, web_port)
 
-    compose_file = work_dir / "docker-compose.yml"
-    if not any((work_dir / name).is_file() for name in COMPOSE_FILENAMES):
-        if compose_file.is_symlink() or compose_file.exists():
-            raise SystemExit(f"Setup requires a regular local path for {compose_file.name}.")
-        create_file(compose_file, fetch_repo_file("docker-compose.yml"), mode=0o644)
+    base_compose = next((name for name in COMPOSE_FILENAMES if (work_dir / name).is_file()), None)
+    if base_compose is None:
+        base_compose = "docker-compose.yml"
+        fetch_compose_file(work_dir, base_compose)
+    # Keystone's Config lowercases the provider, so a kept `provider: OpenVINO` counts too.
+    vision_provider = (
+        created[0].provider if created is not None
+        else get_yaml_field(config.read_text(encoding="utf-8"), "vision", "provider") or ""
+    ).strip().lower()
+    # The built-in OpenVINO model needs the -intel image. docker-compose.intel.yml also passes /dev/dri
+    # through, which Docker refuses on a host without it, so such a host gets the image alone.
+    override = None
+    if vision_provider == "openvino":
+        override = INTEL_COMPOSE_FILE if render_gid is not None else OPENVINO_CPU_COMPOSE_FILE
+        if not (work_dir / override).is_file():
+            fetch_compose_file(work_dir, override)
 
     # The operator edits the config and Keystone reads it. Keystone owns state.
     privileged = [] if os.geteuid() == 0 else ["sudo"]
@@ -690,7 +736,7 @@ def main(target: Path | None = None) -> None:
     )
     subprocess.run([*privileged, "chgrp", env["KEYSTONE_CONFIG_GID"], config], check=True)
     subprocess.run([*privileged, "chmod", "0640", config], check=True)
-    compose_cmd = docker_compose_cmd(os.environ)
+    start_cmd = start_command(docker_compose_cmd(os.environ), base_compose, override)
     if created is not None:
         vision, features, written_model, web_bind_host, web_port = created
         print_summary(
@@ -699,11 +745,11 @@ def main(target: Path | None = None) -> None:
             written_model=written_model,
             web_bind_host=web_bind_host,
             web_port=web_port,
-            compose_cmd=compose_cmd,
+            start_cmd=start_cmd,
             warn_aiport_port_conflict=bool(features.get("aiport")) and tcp_port_in_use(443),
         )
     else:
-        print(f"Existing config.yaml kept. Run {compose_cmd} up -d to start Keystone.")
+        print(f"Existing config.yaml kept. Run {start_cmd} to start Keystone.")
 
 
 if __name__ == "__main__":

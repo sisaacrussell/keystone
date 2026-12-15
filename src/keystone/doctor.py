@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import shlex
 import socket
 import ssl
@@ -12,7 +13,7 @@ import struct
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
@@ -24,12 +25,12 @@ import yaml
 from . import hw_probe
 from .acceleration import acceleration_diagnostics
 from .config import Config, load_config
-from .control import ControlService
 from .homebrew import resolve_tool
 from .macos_cli import default_config_path
 from .macos_postgres import PG_ADMIN_URL, PG_EXTENSIONS, PG_PORT, PG_SOCKET
 from .ort_runtime import available_providers
 from .pg_forward import ForwardConfig
+from .postgres import build_psql_command
 
 
 def _tcp_open(host: str, port: int) -> bool:
@@ -71,13 +72,17 @@ def _postgres_accepting(host: str, port: int) -> bool:
     return _probe_process(["pg_isready", "-q", "-h", host, "-p", str(port), "-t", "2"]) is not None
 
 
-def _probe_process(argv: list[str], *, stdin: str | None = None, env=None) -> str | None:
+def _probe_process(
+    argv: list[str], *, stdin: str | None = None, env=None, stderr: list[str] | None = None
+) -> str | None:
     try:
         result = subprocess.run(
             argv, input=stdin, env=env, capture_output=True, text=True, timeout=8
         )
         if result.returncode == 0:
             return result.stdout.strip()
+        if stderr is not None:
+            stderr.append(result.stderr)
     except (OSError, subprocess.SubprocessError):
         pass
     return None
@@ -147,11 +152,48 @@ def _postgres_checks(cfg: Config, psql: str) -> tuple[bool, bool, bool]:
     return tls, role, extensions
 
 
-def _postgres_permissions(dsn: str, psql: str) -> tuple[bool, bool]:
-    argv, env = ControlService._build_psql_command(dsn, psql)
+# psql prints connection warnings, such as a collation version mismatch, before the error.
+_PSQL_ERROR_LINE = re.compile(r"\b(?:ERROR|FATAL|PANIC):|^psql: error:|^\\connect:")
+
+
+def _postgres_error_detail(stderr: list[str], env: Mapping[str, str] | None) -> str:
+    if not stderr:
+        return ""
+    lines = stderr[0].splitlines()
+    start = next((i for i, line in enumerate(lines) if _PSQL_ERROR_LINE.search(line)), 0)
+    reason = "\n".join(lines[start:]).removeprefix("psql: error: ")
+    password = (os.environ if env is None else env).get("PGPASSWORD")
+    if password:
+        reason = reason.replace(password, "<redacted>")
+    reason = " ".join(reason.split())
+    if len(reason) > 300:
+        reason = reason[:297] + "..."
+    return f" PostgreSQL said: {reason}" if reason else ""
+
+
+def _postgres_permissions(
+    dsn: str, psql: str, *, errors: dict[str, str] | None = None
+) -> tuple[bool, bool]:
+    argv, env = build_psql_command(dsn, psql)
+    # Probe the SET ROLE password-rotation path first, then the direct ALTER ROLE
+    # fallback that installs created before the SET-only migration still use.
+    rotation_stderr: list[str] = []
     role = _probe_process(
-        argv, env=env, stdin='BEGIN; ALTER ROLE "unifi-protect" LOGIN; ROLLBACK;\n'
+        argv,
+        env=env,
+        stderr=rotation_stderr,
+        stdin=(
+            'BEGIN; SET ROLE "unifi-protect"; '
+            "ALTER ROLE \"unifi-protect\" WITH PASSWORD 'keystone-doctor-probe'; "
+            'RESET ROLE; ROLLBACK;\n'
+        ),
     ) is not None
+    if not role:
+        role = _probe_process(
+            argv, env=env, stdin='BEGIN; ALTER ROLE "unifi-protect" LOGIN; ROLLBACK;\n'
+        ) is not None
+    if not role and errors is not None:
+        errors["rotation"] = _postgres_error_detail(rotation_stderr, env)
 
     # The Homebrew peer role may connect only to postgres. Inspect the database
     # using the original cluster owner, without granting the rotation role more access.
@@ -162,21 +204,32 @@ def _postgres_permissions(dsn: str, psql: str) -> tuple[bool, bool]:
     else:
         pg_argv = argv
         pg_sql = '\\connect unifi-protect\n\\pset tuples_only on\n\\pset format unaligned\n' + pg_sql
-    extensions = _probe_process(pg_argv, stdin=pg_sql, env=env) == "3"
+    extensions_stderr: list[str] = []
+    extensions = _probe_process(pg_argv, stdin=pg_sql, env=env, stderr=extensions_stderr) == "3"
+    if not extensions and errors is not None:
+        errors["extensions"] = _postgres_error_detail(extensions_stderr, env)
     return role, extensions
 
 
-def external_postgres_url(env: Mapping[str, str]) -> str:
+def external_postgres_url(
+    env: Mapping[str, str],
+    *,
+    config_path: str | os.PathLike[str] | None = None,
+) -> str:
     """Return keystone-aio's admin URL for an external server. psql reads the password from PGPASSWORD."""
-    upstream = ForwardConfig.from_env(env).upstream
+    upstream = ForwardConfig.from_env(env, config_path=config_path).upstream
     user = quote(env.get("KEYSTONE_POSTGRES_USER") or "keystone", safe="")
     return f"postgresql://{user}@{upstream}/postgres?sslmode=require"
 
 
 def external_postgres_admin_url(env: Mapping[str, str]) -> str:
     """Validate the AIO external PostgreSQL settings and return Keystone's admin URL."""
-    print(f"Using external PostgreSQL at {ForwardConfig.from_env(env).upstream}.", file=sys.stderr)
-    dsn = external_postgres_url(env)
+    config_path = env.get("KEYSTONE_CONFIG") or None
+    print(
+        f"Using external PostgreSQL at {ForwardConfig.from_env(env, config_path=config_path).upstream}.",
+        file=sys.stderr,
+    )
+    dsn = external_postgres_url(env, config_path=config_path)
     check_external_postgres(dsn)
     return dsn
 
@@ -199,18 +252,21 @@ def check_external_postgres(dsn: str) -> None:
     if not _postgres_tls(host, port):
         raise ValueError("External PostgreSQL needs TLS 1.2 or newer. Enable ssl = on and configure a certificate.")
 
-    role, extensions = _postgres_permissions(dsn, "psql")
+    errors: dict[str, str] = {}
+    role, extensions = _postgres_permissions(dsn, "psql", errors=errors)
     if not role:
         raise ValueError(
             'The external PostgreSQL login could not rotate the "unifi-protect" password. '
             "Check KEYSTONE_POSTGRES_USER, KEYSTONE_POSTGRES_PASSWORD and access to the postgres database, "
             "then apply docker/init-protect-db.sql as a superuser."
+            + errors.get("rotation", "")
         )
     if not extensions:
         raise ValueError(
             'The "unifi-protect" database must be accessible to KEYSTONE_POSTGRES_USER and have '
             "vector, pg_trgm and intarray. Check CONNECT privileges and pg_hba.conf, "
             "then apply docker/init-protect-db.sql."
+            + errors.get("extensions", "")
         )
 
 
@@ -324,6 +380,25 @@ def _report_discovery(cfg: Config) -> None:
                   "system services with sudo keystone macos install-daemons.")
 
 
+def _report_local_vision(cfg: Config, check: Callable[[str, bool], None]) -> None:
+    """vision.provider openvino: the runtime is installed and the model is on disk or downloadable."""
+    import importlib.util
+
+    from .vlm_openvino import _MODEL_FILE, CATALOG, openvino_model_verified
+
+    check("OpenVINO GenAI (local captions)", importlib.util.find_spec("openvino_genai") is not None)
+    spec = CATALOG.get(cfg.vision.model)
+    if spec is None:
+        check(f"Local vision model folder {cfg.vision.model}", Path(cfg.vision.model, _MODEL_FILE).is_file())
+        return
+    if openvino_model_verified(cfg.vision.model, Path(cfg.vision.model_dir)):
+        check(f"Local vision model {spec['label']}", True)
+    elif cfg.vision.auto_download:
+        print(f"INFO  Local vision model {spec['label']} downloads on first use ({spec['size'] / 1e9:.1f} GB)")
+    else:
+        check(f"Local vision model {spec['label']} (vision.auto_download is off)", False)
+
+
 def _report_acceleration(cfg: Config) -> None:
     report = acceleration_diagnostics(cfg.acceleration, cfg.ffmpeg_path)
     hardware = report["hardware"]
@@ -366,8 +441,9 @@ def _report_acceleration(cfg: Config) -> None:
 
 
 def command(path: str | None) -> int:
+    resolved_config = default_config_path(path)
     try:
-        cfg = load_config(default_config_path(path))
+        cfg = load_config(resolved_config)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         print(f"doctor: {exc}", file=sys.stderr)
         return 1
@@ -388,7 +464,10 @@ def command(path: str | None) -> int:
                 try:
                     if os.environ.get("KEYSTONE_POSTGRES_HOST"):
                         # keystone-aio external mode passes this URL and password to the daemon only.
-                        cfg.device.postgres_admin_url = external_postgres_url(os.environ)
+                        cfg.device.postgres_admin_url = external_postgres_url(
+                            os.environ,
+                            config_path=resolved_config or os.environ.get("KEYSTONE_CONFIG") or None,
+                        )
                         os.environ.setdefault("PGPASSWORD", os.environ.get("KEYSTONE_POSTGRES_PASSWORD", ""))
                     tls, role, extensions = _postgres_checks(cfg, psql)
                 except ValueError:
@@ -409,6 +488,8 @@ def command(path: str | None) -> int:
         check(f"Protect {cfg.controller.host}:{port}", _tcp_open(cfg.controller.host, port))
     if cfg.device.enabled and cfg.vision.provider.lower() == "ollama":
         check("Ollama API", ollama_reachable(cfg.vision.base_url))
+    if cfg.device.enabled and cfg.vision.provider.lower() == "openvino":
+        _report_local_vision(cfg, check)
     if cfg.device.enabled:
         _listener("AI Key TCP", cfg.device.bind_host, cfg.device.mgmt_port, socket.SOCK_STREAM)
     if cfg.aiport.enabled:

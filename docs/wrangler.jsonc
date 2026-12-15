@@ -1,0 +1,42 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  // Serves keystone.armstr.ng/docs*. keystone-web (a separate Worker on the same hostname)
+  // serves everything else. Deploy with CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set in
+  // the environment: no account ID belongs in this public repo.
+  "name": "keystone-docs",
+  "main": "./worker/index.ts",
+  // AI Search bindings need 2026-03-27 or later.
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./out",
+    "binding": "ASSETS",
+    "html_handling": "auto-trailing-slash",
+    // Serves the nearest 404.html, which is /docs/404.html.
+    "not_found_handling": "404-page",
+    // Pages and Markdown go through the Worker for content negotiation and headers;
+    // hashed build files are served straight from the asset store.
+    "run_worker_first": ["/docs*", "!/docs/_next/*"]
+  },
+  "routes": [{ "pattern": "keystone.armstr.ng/docs*", "zone_name": "armstr.ng" }],
+  "workers_dev": true,
+  "ai": { "binding": "AI", "remote": true },
+  // remote: wrangler dev uses the real index; there is no local AI Search.
+  "ai_search": [{ "binding": "DOCS_SEARCH", "instance_name": "keystone-docs", "remote": true }],
+  "ratelimits": [
+    {
+      "name": "CHAT_LIMITER",
+      // Any integer unique to this account's rate limiters.
+      "namespace_id": "4407",
+      // Ask AI questions per visitor IP address.
+      "simple": { "limit": 6, "period": 60 }
+    }
+  ],
+  "vars": {
+    // The Workers AI model behind Ask AI.
+    "CHAT_MODEL": "@cf/google/gemma-4-26b-a4b-it"
+  },
+  // Uploads new and changed pages to AI Search and removes deleted ones.
+  "triggers": { "crons": ["*/15 * * * *"] },
+  "observability": { "enabled": true }
+}

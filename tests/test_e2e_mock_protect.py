@@ -52,7 +52,7 @@ class _FakeVision:
     enabled = True
 
     def __init__(self) -> None:
-        self.calls: list[tuple[int, bool, list[float] | None, str]] = []
+        self.calls: list[tuple[int, bool, list[float] | None, str, list[str] | None]] = []
 
     async def describe(
         self,
@@ -63,11 +63,12 @@ class _FakeVision:
         hint="",
         summary_only=False,
         people=None,
+        vehicles=None,
         focus_objects=None,
     ):
         assert len(images) >= 1
         assert images[0].startswith(b"\xff\xd8\xff")
-        self.calls.append((len(images), summary_only, frame_offsets_s, hint))
+        self.calls.append((len(images), summary_only, frame_offsets_s, hint, vehicles))
         return VisionResult(
             description="Red Tesla Model Y parked in the driveway.",
             tags=[] if summary_only else ["red", "tesla", "suv", "driveway"],
@@ -92,10 +93,11 @@ def _make_sample_mp4(tmp_path: Path) -> bytes:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         pytest.skip("ffmpeg is required for e2e MP4 test")
+    # The event export includes three seconds of pre-roll before the two-second event.
     out = tmp_path / "sample.mp4"
     subprocess.run(
         [
-            ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=red:s=320x180:d=2",
+            ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=red:s=320x180:d=5",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out),
         ],
         check=True,
@@ -326,6 +328,7 @@ async def test_full_protect_lifecycle_adopt_caption_search_webhook(tmp_path: Pat
         assert ram["keyMomentsTags"][0]["keyMomentMs"] == 1500
         assert runtime.vision.calls[0][0] == 3
         assert runtime.vision.calls[0][1] is False
+        assert runtime.vision.calls[0][4] == []
         assert "Camera layout (Yard): House on the left; uphill driveway exits toward the gate." in runtime.vision.calls[0][3]
         assert len(ram["thumbnailTags"]) == 1
         assert ram["thumbnailTags"][0]["trackerID"] == 42
@@ -397,3 +400,91 @@ async def test_full_protect_lifecycle_adopt_caption_search_webhook(tmp_path: Pat
         await runtime.stop()
         for runner in runners:
             await runner.cleanup()
+
+
+async def test_runtime_drains_search_when_adoption_finishes_during_shutdown(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.device.bind_host = "127.0.0.1"
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.device.mgmt_port = 0
+    cfg.device.discovery_enabled = False
+    cfg.device.mgmt_use_tls = False
+    cfg.web.enabled = False
+    cfg.aiport.enabled = False
+    opened = asyncio.Event()
+    active_searches = 0
+
+    async def hold_control(service):
+        await asyncio.Future()
+
+    async def hold_search(service):
+        nonlocal active_searches
+        active_searches += 1
+        opened.set()
+        try:
+            await asyncio.Future()
+        finally:
+            active_searches -= 1
+
+    monkeypatch.setattr("keystone.app.load_or_pin_fingerprint", lambda *args, **kwargs: ("ab" * 32, True))
+    monkeypatch.setattr("keystone.app.ControlService._run_loop", hold_control)
+    monkeypatch.setattr("keystone.app.SearchService._connect_once", hold_search)
+    embedder = _FakeEmbedder()
+    runtime = KeystoneRuntime(cfg, embedder=embedder, vision=_FakeVision())
+    await runtime.start()
+    control, search = runtime.control, runtime.search
+    assert control is not None and search is not None
+    original_stop = control.stop
+    queued_callback = control.on_adopted
+    real_search_start = search.start
+    real_search_stop = search.stop
+    shutdown_starts = []
+    control_drained_before_search = []
+    embedder_closed_with_search = []
+    runtime.store.state["management"] = {"token": "test-adopt-token"}
+    control._pending_token = "test-adopt-token"
+    control._time_sync_id = "test-adopt-time-sync"
+
+    async def adopt_while_stopping():
+        await control._handle_response({"id": "test-adopt-time-sync", "errorCode": 0}, {})
+        if queued_callback is not None:
+            await queued_callback()
+        await original_stop()
+
+    async def track_search_start():
+        shutdown_starts.append(True)
+        await real_search_start()
+
+    async def track_search_stop():
+        control_drained_before_search.append(control._task is None)
+        await real_search_stop()
+
+    async def close_embedder():
+        embedder_closed_with_search.append(
+            active_searches > 0 or search._task is not None or control._task is not None
+        )
+
+    monkeypatch.setattr(search, "start", track_search_start)
+    monkeypatch.setattr(search, "stop", track_search_stop)
+    monkeypatch.setattr(control, "stop", adopt_while_stopping)
+    monkeypatch.setattr(embedder, "close", close_embedder)
+    try:
+        await asyncio.wait_for(runtime.stop(), 3)
+        assert embedder_closed_with_search == [False]
+        assert shutdown_starts == []
+        assert control_drained_before_search == [True]
+        assert runtime.store.adopted
+        assert active_searches == 0
+    finally:
+        await search.stop()
+
+    # A new runtime should still connect using the adoption persisted during shutdown.
+    opened.clear()
+    restarted = KeystoneRuntime(cfg, embedder=_FakeEmbedder(), vision=_FakeVision())
+    await restarted.start()
+    try:
+        await asyncio.wait_for(opened.wait(), 2)
+        assert active_searches == 1
+    finally:
+        await restarted.stop()
+    assert active_searches == 0

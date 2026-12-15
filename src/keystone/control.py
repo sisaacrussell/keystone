@@ -6,19 +6,16 @@ Portions adapted from Olli0103/unifi-protect-local-ai (Apache-2.0); modified for
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import math
 import os
-import shlex
 import ssl
 import sys
 import time
 from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit, urlunsplit
 
 import aiohttp
 from aiohttp import web
@@ -31,9 +28,16 @@ from .auth import (
     resolve_controller_ips,
     verify_credential_sync,
 )
-from .config import Config, generate_unicast_mac, normalize_mac
-from .homebrew import resolve_tool
+from .config import (
+    PROTECT_RETRO_BUDGET_PER_PROCESSOR,
+    Config,
+    generate_unicast_mac,
+    is_ubiquiti_mac,
+    non_ubiquiti_mac_hint,
+    normalize_mac,
+)
 from .macos_metrics import memory_percent
+from .postgres import build_psql_command, run_psql
 from .tls import PinnedTCPConnector
 from .ucp4 import (
     MAX_RECORD_BYTES,
@@ -63,20 +67,17 @@ _PROTECT_AI_SETTING_KEYS: tuple[tuple[str, str], ...] = (
     ("enableFaceEnhance", "faceEnhance"),
 )
 
-# Protect 7.3.74 runRetroactiveProcessing dispatches min(remaining, 50 * aiprocessors -
-# UI_TASK_NUM) multipleImages jobs per batch and waits 10s whenever that budget is <= 0.
-PROTECT_RETRO_BUDGET_PER_PROCESSOR = 50
 _WS_HANDSHAKE_TIMEOUT_S = 15.0
 
 
 def build_task_queue_info(counts: dict[str, int], *, retroactive_enabled: bool) -> dict[str, int]:
     """Answer getTaskQueueInfo from WorkerService.status() counters.
 
-    UI_AUTO_RAM is the true backlog (queued + running). UI_TASK_NUM is what Protect subtracts
-    from its retroactive budget, so with retroactive processing on it is raised until
-    ``50 - UI_TASK_NUM`` equals the free retroactive slots: Protect's next batch then fits in
-    the retroactive queue exactly instead of being rejected. While live jobs are waiting it
-    reports the full budget, so Protect pauses the backfill (10s re-poll) until they drain.
+    UI_AUTO_RAM reports queued and running RAM jobs. Protect uses UI_TASK_NUM for both live
+    routing and retroactive batch sizing. It reports the true backlog before backfill starts,
+    so an idle processor remains eligible for live jobs regardless of its retroactive capacity.
+    With retroactive work queued or active, cap the next batch to the free retroactive slots.
+    While live jobs wait in the queue, exhaust the retroactive budget so Protect pauses backfill.
     """
     backlog = int(counts.get("queued", 0)) + int(counts.get("active", 0))
     enhance = min(backlog, max(0, int(counts.get("enhance", 0))))
@@ -84,10 +85,12 @@ def build_task_queue_info(counts: dict[str, int], *, retroactive_enabled: bool) 
     ram = max(0, backlog - enhance - stt)
     task_num = backlog
     if retroactive_enabled and "retroactiveCapacity" in counts:
-        free = max(0, int(counts["retroactiveCapacity"]) - int(counts.get("retroactiveQueued", 0)))
+        retro_queued = int(counts.get("retroactiveQueued", 0))
         if int(counts.get("liveQueued", 0)) > 0:
-            free = 0
-        task_num = max(backlog, PROTECT_RETRO_BUDGET_PER_PROCESSOR - free)
+            task_num = max(backlog, PROTECT_RETRO_BUDGET_PER_PROCESSOR)
+        elif retro_queued > 0 or int(counts.get("retroactiveActive", 0)) > 0:
+            free = max(0, int(counts["retroactiveCapacity"]) - retro_queued)
+            task_num = max(backlog, PROTECT_RETRO_BUDGET_PER_PROCESSOR - free)
     out = dict.fromkeys(_QUEUE_FIELDS, 0)
     out["UI_AUTO_RAM"] = ram
     out["UI_AUTO_FACE_ENHANCE"] = enhance
@@ -122,9 +125,34 @@ class DeviceStateStore:
         if self.path.is_file():
             self.state = json.loads(self.path.read_text(encoding="utf-8"))
         if configured_mac:
-            self.state["mac"] = normalize_mac(configured_mac)
-        elif not self.state.get("mac"):
-            self.state["mac"] = generate_unicast_mac()
+            normalized = normalize_mac(configured_mac)
+            previous = str(self.state.get("mac") or "").upper()
+            self.state["mac"] = normalized
+            if previous and previous != normalized and (
+                self.state.get("adopted")
+                or self.state.get("management")
+                or self.state.get("credential")
+            ):
+                LOG.info(
+                    "Configured MAC changed (%s -> %s); clearing stale adoption state for re-adoption",
+                    previous,
+                    normalized,
+                )
+                self.clear_adoption()
+                return
+        else:
+            existing = str(self.state.get("mac") or "").upper()
+            has_token = bool((self.state.get("management") or {}).get("token"))
+            if not existing:
+                self.state["mac"] = generate_unicast_mac()
+            elif not self.adopted and not has_token and not is_ubiquiti_mac(existing):
+                replacement = generate_unicast_mac()
+                LOG.info(
+                    "Replacing unadopted non-Ubiquiti MAC %s with %s for Protect 7.4.118+ compatibility",
+                    existing,
+                    replacement,
+                )
+                self.state["mac"] = replacement
         self.save()
 
     @property
@@ -146,10 +174,26 @@ class DeviceStateStore:
         new_state.pop("management", None)
         new_state.pop("credential", None)
         new_state.pop("protectFaceRecognitionUpdatedAtMs", None)
+        new_state.pop("motion_alarm_cameras", None)
         # Persist before publishing: a failed write must not leave RAM unadopted while disk
         # still holds the adopted identity.
         self._save_state(new_state)
         self.state = new_state
+
+    def set_motion_source(self, key: str, selected: bool) -> None:
+        known = set(self.state.get("motion_alarm_cameras", ()))
+        if (key in known) == selected:
+            return
+        if selected:
+            known.add(key)
+            state = {**self.state, "motion_alarm_cameras": sorted(known)}
+            self._save_state(state)
+            self.state = state
+        else:
+            known.remove(key)
+            # An immediate re-pair still needs a new ON if the disk is unavailable.
+            self.state["motion_alarm_cameras"] = sorted(known)
+            self.save()
 
     def save(self) -> None:
         self._save_state(self.state)
@@ -212,10 +256,12 @@ class ControlService:
         self._reannounce = False
 
         self.connected = False
+        self._connected_at = 0.0
         self.last_error: str | None = None
         self.connections = 0
         self.command_counts: dict[str, int] = {}
         self._last_protect_stt_enabled: bool | None = None
+        self._last_protect_lpr_enabled: bool | None = None
         self._post_vlm_by_camera: dict[str, bool] = {}
 
     @property
@@ -480,6 +526,7 @@ class ControlService:
             self.store.state.pop("changeAiInferAgentSettings", None)
             self.store.state.pop("protectFaceRecognitionUpdatedAtMs", None)
             self._last_protect_stt_enabled = None
+            self._last_protect_lpr_enabled = None
             self._post_vlm_by_camera.clear()
             self.store.state["management"] = {
                 "hosts": [f"{self.config.controller.host}:{self.config.controller.control_port}"],
@@ -711,6 +758,7 @@ class ControlService:
                 else:
                     self._ws = ws
                     self.connected = True
+                    self._connected_at = time.monotonic()
                     self.last_error = None
                     self.connections += 1
             if superseded:
@@ -757,7 +805,19 @@ class ControlService:
                     elif frame.type == aiohttp.WSMsgType.ERROR:
                         raise ConnectionError(f"Control WSS error (close_code={ws.close_code})")
                 if ws.close_code not in (None, 1000, 1001):
-                    raise ConnectionError(f"Control WSS closed (close_code={ws.close_code})")
+                    hint = ""
+                    if (
+                        ws.close_code == 1006
+                        and self.store.adopted
+                        and (time.monotonic() - self._connected_at) < 10.0
+                    ):
+                        hint = non_ubiquiti_mac_hint(
+                            self.store.mac,
+                            configured_mac=self.config.device.mac,
+                            config_key="device.mac",
+                            target="aikey",
+                        )
+                    raise ConnectionError(f"Control WSS closed (close_code={ws.close_code}){hint}")
             finally:
                 try:
                     for task in handlers:
@@ -957,6 +1017,20 @@ class ControlService:
                 elif self.config.stt.enabled and enable_stt and self._last_protect_stt_enabled is False:
                     LOG.info("Protect enabled Speech-to-Text (enableSTT=true)")
                 self._last_protect_stt_enabled = enable_stt
+            enable_lpr = body.get("enableLprRecognize")
+            if isinstance(enable_lpr, bool):
+                lpr_to_protect = self.config.lpr.enabled and self.config.lpr.native_protect
+                if lpr_to_protect and not enable_lpr and self._last_protect_lpr_enabled is not False:
+                    LOG.warning(
+                        "Protect reports License Plate Recognition disabled (enableLprRecognize=false) "
+                        "while lpr.enabled=true; plates this AI Key reads won't appear in Protect until it "
+                        "is enabled. On G4/G5 cameras, enable Legacy Camera Enhancement → License Plate "
+                        "Recognition (on Protect 7.4, at least one camera may also need All Motion turned "
+                        "on under Legacy Camera Enhancement)"
+                    )
+                elif lpr_to_protect and enable_lpr and self._last_protect_lpr_enabled is False:
+                    LOG.info("Protect enabled License Plate Recognition (enableLprRecognize=true)")
+                self._last_protect_lpr_enabled = enable_lpr
             return body
 
         if action in {"updateLcmSettings", "networkStatus"}:
@@ -1152,6 +1226,14 @@ class ControlService:
             ]
         }
 
+    @property
+    def connected_since(self) -> float | None:
+        return self._connected_at if self.connected else None
+
+    @property
+    def postgres_password_sync_pending(self) -> bool:
+        return self._pending_pg_password is not None
+
     async def _schedule_pg_sync_retry(self, new_password: str, epoch: int) -> None:
         async with self._lock:
             if epoch != self._state_epoch:
@@ -1183,82 +1265,54 @@ class ControlService:
                 self._pending_pg_password = None
             return
 
-    @staticmethod
-    def _build_psql_command(admin_url: str, psql_path: str = "") -> tuple[list[str], dict[str, str] | None]:
-        """Build psql argv without exposing any password on the command line (uses PGPASSWORD)."""
-        cleaned = admin_url.strip()
-        psql = psql_path or (resolve_tool("psql") if sys.platform == "darwin" else None) or "psql"
-        flags = ["-X", "-w", "-v", "ON_ERROR_STOP=1", "-q"]
-        if not cleaned:
-            if sys.platform == "darwin":
-                return [psql, "-h", "/tmp", "-d", "postgres", *flags], None
-            return ["su", "-s", "/bin/sh", "postgres", "-c", shlex.join([psql, *flags])], None
-
-        parsed = urlsplit(cleaned)
-        if parsed.scheme in {"postgres", "postgresql"} and parsed.password is not None:
-            env = dict(os.environ)
-            env["PGPASSWORD"] = unquote(parsed.password)
-            host = parsed.hostname or ""
-            if ":" in host and not host.startswith("["):
-                host = f"[{host}]"
-            netloc = host
-            if parsed.port is not None:
-                netloc = f"{netloc}:{parsed.port}"
-            if parsed.username is not None:
-                netloc = f"{parsed.username}@{netloc}"
-            sanitized_url = urlunsplit(
-                (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
-            )
-            return [psql, sanitized_url, *flags], env
-
-        return [psql, cleaned, *flags], None
-
-    @staticmethod
-    async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
-        """Terminate and reap a psql client left running by cancellation or timeout."""
-        if proc.returncode is not None:
-            return
-        with contextlib.suppress(ProcessLookupError):
-            proc.terminate()
+    async def _run_psql_password_sql(
+        self, cmd: list[str], env: dict[str, str] | None, sql: str
+    ) -> tuple[int, str]:
+        """Run one password-sync statement through psql and return its exit code and stderr."""
         try:
-            await asyncio.wait_for(proc.wait(), timeout=2)
-        except TimeoutError:
-            pass
-        finally:
-            # Cancellation during the TERM grace must still KILL and reap the client.
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-                await proc.wait()
-
-    async def _sync_postgres_password(self, new_password: str) -> None:
-        """Sync rotated Protect device password to PostgreSQL unifi-protect role."""
-        escaped = new_password.replace("'", "''")
-        sql = f"ALTER ROLE \"unifi-protect\" WITH PASSWORD '{escaped}';\n"
-        cmd, env = self._build_psql_command(
-            self.config.device.postgres_admin_url, self.config.device.psql_path
-        )
-        proc: asyncio.subprocess.Process | None = None
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
-            _, stderr = await asyncio.wait_for(proc.communicate(sql.encode("utf-8")), timeout=10)
-        except asyncio.CancelledError:
-            if proc is not None:
-                await self._terminate_process(proc)
-            raise
+            returncode, _, stderr = await run_psql(cmd, env, sql)
         except Exception as exc:
-            if proc is not None:
-                await self._terminate_process(proc)
             LOG.error("PostgreSQL password sync failed (%s)", type(exc).__name__)
             raise CommandError(1, f"PostgreSQL password sync failed ({type(exc).__name__})") from exc
-        if proc.returncode != 0:
-            err = stderr.decode("utf-8", errors="replace").strip()[:160]
-            LOG.error("PostgreSQL password sync exited %d: %s", proc.returncode, err)
-            raise CommandError(1, f"PostgreSQL password sync exited {proc.returncode}")
+        return returncode, stderr
+
+    async def _sync_postgres_password(self, new_password: str) -> None:
+        """Sync rotated Protect device password to PostgreSQL unifi-protect role.
+
+        Enter ``unifi-protect`` first and change its own password, which requires only
+        membership with SET (no CREATEROLE or ADMIN option). Existing installs created
+        before that migration still hold ADMIN with SET disabled, so fall back to the
+        direct ALTER ROLE when PostgreSQL denies SET ROLE (SQLSTATE 42501).
+        """
+        escaped = new_password.replace("'", "''")
+        direct_sql = f"ALTER ROLE \"unifi-protect\" WITH PASSWORD '{escaped}';\n"
+        set_role_sql = (
+            "\\set VERBOSITY verbose\n"
+            'SET ROLE "unifi-protect";\n'
+            f"{direct_sql}"
+            "RESET ROLE;\n"
+        )
+        try:
+            cmd, env = build_psql_command(
+                self.config.device.postgres_admin_url, self.config.device.psql_path
+            )
+        except ValueError as exc:
+            raise CommandError(1, "Invalid PostgreSQL admin connection string") from exc
+
+        def redact(text: str) -> str:
+            for secret in (escaped, new_password, (env or os.environ).get("PGPASSWORD")):
+                if secret:
+                    text = text.replace(secret, "<redacted>")
+            return text
+
+        returncode, err = await self._run_psql_password_sql(cmd, env, set_role_sql)
+        if returncode != 0 and "42501" in err:
+            LOG.warning(
+                "PostgreSQL password sync via SET ROLE denied (%s); retrying with direct ALTER ROLE",
+                redact(err.splitlines()[0])[:160],
+            )
+            returncode, err = await self._run_psql_password_sql(cmd, env, direct_sql)
+        if returncode != 0:
+            LOG.error("PostgreSQL password sync exited %d: %s", returncode, redact(err)[:160])
+            raise CommandError(1, f"PostgreSQL password sync exited {returncode}")
         LOG.info("Synced rotated password to PostgreSQL role unifi-protect")

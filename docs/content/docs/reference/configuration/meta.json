@@ -1,0 +1,12 @@
+{
+  "title": "Configuration",
+  "icon": "Settings",
+  "defaultOpen": false,
+  "pages": [
+    "index",
+    "core",
+    "aiport",
+    "vision-and-search",
+    "models-and-hardware"
+  ]
+}

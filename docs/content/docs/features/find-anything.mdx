@@ -1,0 +1,172 @@
+---
+title: Find Anything
+searchTitle: Search UniFi Protect recordings with Find Anything
+description: Search UniFi Protect events in plain English or with a photo using Keystone's local CLIP model, backfill older events, and pair it with a Built-in AI Controller.
+icon: Search
+---
+
+Find Anything is the search bar in UniFi Protect. With Keystone adopted as an AI Key, you can type *"red Tesla today"* or *"person with a backpack last hour"*, or upload a reference photo, right in Protect's native search. It is **on by default** and runs locally on the CPU with no extra setup. You don't need a vision model or GPU for search.
+
+## How it works [#how-it-works]
+
+- **Indexing:** Keystone runs a local **CLIP ViT-L/14** model (768-dimension ONNX) on the object crops of each event Protect sends it, up to `embeddings.max_objects_per_event` crops per event (default `8`).
+- **Text search (`NL_PARSE`):** Protect sends your query to Keystone, which parses relative time windows such as *"last hour"*, translates other languages if you [turn that on](/docs/features/languages/), and encodes the rest with CLIP.
+- **Photo search (`IMAGE_SEARCH`):** upload a reference photo in Protect's search bar to find similar objects.
+- **Reverification:** Keystone also answers Protect's optional CLIP reverification jobs. Protect 7.4's release notes say detection confidence verification has been removed, so expect reverification jobs only from Protect 7.3.
+- **Search channel:** Keystone connects to Protect on `TCP 7443` (the Find Anything NL Search WebSocket).
+- **Search database:** Protect 7.3 and later stores and queries search vectors in Keystone's **PostgreSQL + `pgvector`** database. Protect connects to it on `TCP 5432` over TLS (`isSearchHost`), and Keystone syncs Protect's rotated password for the `unifi-protect` role. The installers, Docker images and the Home Assistant and Unraid apps set up this database for you. A manual Python install needs PostgreSQL 16+ with `pgvector`, TLS (`ssl = on`), [docker/init-protect-db.sql](https://github.com/seeARMS/keystone/blob/main/docker/init-protect-db.sql) and `device.sync_postgres_password: true`; see [Manual Python install](/docs/install/manual-python/) and [External PostgreSQL](/docs/networking/external-postgresql/).
+- **Protect mode:** Keystone stays in Protect's **Basic Understanding** mode. Protect 7.4+'s **Deep Understanding** mode is restricted to internal Ubiquiti accounts and replaces CLIP search with a separate pipeline.
+
+The network ports are listed in [Ports and VLANs](/docs/networking/ports-and-vlans/#ports).
+
+### Models [#models]
+
+Find Anything defaults to MIT-licensed OpenAI CLIP ViT-L/14 ONNX weights via [Xenova/clip-vit-large-patch14](https://huggingface.co/Xenova/clip-vit-large-patch14). The optional MIT-licensed LAION-2B OpenCLIP weights (for a [Built-in AI Controller](#built-in-ai-controller)) use [Immich's ONNX export](https://huggingface.co/immich-app/ViT-L-14__laion2b-s32b-b82k/tree/e5110eda8c77f29d31f35237287eb7fe0b4508a0). Both are pinned to immutable commits and SHA-256 verified on download. With `embeddings.auto_download: true` (the default), Keystone downloads the selected profile's ONNX weights once.
+
+On Apple Silicon with macOS 27 or newer, the optional [Core AI CLIP image encoder](/docs/hardware/coreai-clip/) can speed up Find Anything indexing, including historical backfill. It uses the same CLIP ViT-L/14 embedding space and keeps the ONNX encoder available for CPU fallback.
+
+## Turn it on [#enable]
+
+<Steps>
+<Step>
+
+### Keep it enabled in Keystone
+
+Find Anything is already enabled in the sample `config.yaml` (`embeddings.enabled: true`), and every install method sets up both Keystone and the local search database Protect 7.3+ uses for Find Anything. There is nothing to turn on in Keystone.
+
+</Step>
+<Step>
+
+### Turn on indexing in Protect
+
+In UniFi Protect, enable **Settings → Intelligence → Basic Understanding** *(Protect 7.3: **Basic Object Recognition**)*, plus **Smart Detections** on each camera you want to search.
+
+On Protect 7.4+, **Basic Understanding** combines **Object Indexing**, **AI Summary** and **Speech to Text** in one card, and it can show **On (All)** right after adoption while some features are still off underneath. See [Protect 7.4 Basic Understanding](/docs/after-adoption/#protect-7-4-basic-understanding) for how to turn everything on.
+
+</Step>
+<Step>
+
+### Test a search
+
+Trigger a new smart detection on a camera, then search for it with **Find Anything**. The first search can take a few seconds while the text model loads. Events recorded before adoption aren't included until you turn on [backfill](#backfill).
+
+</Step>
+</Steps>
+
+Protect picks up newly enabled features automatically. No re-adoption is needed.
+
+## Example searches [#examples]
+
+| Query | What it finds |
+| --- | --- |
+| `red Tesla today` | Red Tesla vehicles, today in the controller's timezone |
+| `person with a backpack last hour` | People carrying a backpack in the last hour |
+| A reference photo | Objects that look like the photo |
+
+Keystone parses time expressions in the Protect controller's timezone and turns them into a time filter. The rest of the query is the visual search. Examples include `today`, `yesterday`, `last hour`, `last 48 hours`, `past 25 minutes`, `a couple hours ago`, `two days ago`, `last tuesday`, `last week`, `this past weekend`, `last month`, `since 6pm`, `yesterday at 3pm`, `tuesday between 2pm and 5pm` and `yesterday from 11pm to 2am`. Keystone returns one contiguous time window per search. Visual phrases such as `night vision` or `evening dress` are kept as descriptions, not read as times.
+
+To search in Dutch, French, German or Russian, see [Search in other languages](/docs/features/languages/).
+
+## Person re-identification [#person-re-identification]
+
+Keystone also answers Protect's person-scan requests for paused recordings and images. Scan queries use the same CLIP-derived, 1024-value ReID vectors as Keystone's indexed person detections, so existing person vectors remain compatible when the CLIP model profile stays the same.
+
+With AI Port enabled, scans return a rectangular outline for each detected person. With AI Port disabled (the default), Keystone treats the entire frame as one person region, even if nobody is visible.
+
+This path supports **people only**. Use text or [photo search](#how-it-works) for vehicles, animals and other objects. Keystone uses visual similarity from CLIP rather than Ubiquiti's proprietary ReID model; it can confuse similar clothing and may miss a person after changes in clothing, lighting or viewpoint. ReID vectors from a physical AI Key are not interchangeable with Keystone's vectors, even when both use the LAION profile for ordinary Find Anything search. The rectangular outlines are bounding boxes, not pixel-level segmentation masks.
+
+## Backfill older events [#backfill]
+
+Find Anything only finds events that Keystone has indexed. Backfill (retroactive processing) also indexes events recorded before Keystone was adopted. It's off by default so existing installs don't kick off a multi-hour backfill unexpectedly.
+
+To turn it on, use Protect 7.3.74 or later, set `embeddings.retroactive_processing: true` (or `KEYSTONE_EMBEDDINGS_RETROACTIVE=true`) and restart Keystone. In the Home Assistant OS app, turn on [**Backfill older events**](/docs/install/home-assistant/#backfill-older-events) instead. Backfill needs the default `clip` embeddings backend.
+
+```yaml title="config.yaml"
+embeddings:
+  retroactive_processing: true
+  retroactive_max_queued: 50        # Holds one full Protect batch at idle (separate from max_queue_size)
+  retroactive_batch_delay_ms: 0     # Pause after each retroactive event (e.g. 200 on low-power hosts)
+```
+
+How it runs:
+
+- Protect sends unindexed events in batches of up to 50 and marks each done as Keystone indexes it. This can take hours on large NVRs.
+- Events that Protect already considers indexed keep their existing vectors, even if the embedding model has changed.
+- On consoles with a [Built-in AI Controller](#built-in-ai-controller), such as the UNVR G2 or G2 Pro, Protect may already consider historical events indexed, so backfill can stay `Idle`.
+- Backfill uses a separate queue. Live jobs are dispatched first, and waiting live jobs pause backfill. On macOS, historical thumbnails are encoded in smaller batches so live jobs and camera analyzers have more frequent opportunities to run.
+- The default `retroactive_max_queued: 50` holds Protect's full idle batch.
+- Thumbnails Protect has already pruned or that are corrupt are skipped one at a time, so backfill never loops on deleted events.
+- **Low-power hosts:** Set `embeddings.retroactive_batch_delay_ms: 200` (or `500`) on a Raspberry Pi or N100 mini PC to leave CPU headroom during long backfills. Historical indexing runs on the CPU and can keep a small ARM host busy for hours.
+
+Track progress on the dashboard's **Find Anything** card (the **Retroactive backfill** row) or in `/api/status`. During startup, `search.semanticIndex.ready` can be false with zero tags while the index loads. AI Port per-camera `framesAnalyzed` and `eventsEmitted` counters reset on restart. The [Prometheus metrics](/docs/features/dashboard-and-integrations/#metrics) `keystone_retroactive_jobs_total` and `keystone_retroactive_images_total` count finished backfill work.
+
+## Find Anything with a Built-in AI Controller [#built-in-ai-controller]
+
+On a UNVR G2 running Protect 7.3.74 or later, Protect can split event indexing between Keystone and its Built-in AI Controller while routing Find Anything text queries to Keystone. Use the LAION-2B profile to match the embedding space observed on the Built-in AI Controller. This profile is also an option for setups that mix Keystone with a physical Ubiquiti AI Key. See the [compatibility measurements in issue #246](https://github.com/seeARMS/keystone/issues/246).
+
+Set this in `config.yaml` and restart Keystone:
+
+```yaml title="config.yaml"
+embeddings:
+  backend: clip
+  model: laion-vit-l-14
+  quantization: fp32
+```
+
+- Process environment equivalents are `KEYSTONE_EMBEDDINGS_BACKEND=clip`, `KEYSTONE_EMBEDDINGS_MODEL=laion-vit-l-14` and `KEYSTONE_EMBEDDINGS_QUANTIZATION=fp32`.
+- In Home Assistant, select `laion-vit-l-14` for **Find Anything model** (`embeddings_model`) on the **Configuration** tab. It uses `fp32` with every memory profile.
+- The LAION profile requires `fp32` and uses ONNX on all hosts.
+- Check the active profile in `embeddings.modelProfile` at `/api/status`.
+
+<Callout type="warn" title="Switching profiles leaves older events behind">
+
+OpenAI ViT-L/14 (`openai-vit-l-14`) remains the default and keeps existing Keystone event vectors searchable without re-indexing. Switching profiles changes the embedding space for newly indexed events and queries, so previously indexed Keystone events won't match queries from the new model. Protect's [retroactive processing](#backfill) only handles events it considers unindexed and won't re-index already-indexed history.
+
+</Callout>
+
+## Settings [#settings]
+
+These are the Find Anything settings you're most likely to change. The full list, with every environment variable, is in the configuration reference under [`embeddings`](/docs/reference/configuration/vision-and-search/#embeddings) and [`search`](/docs/reference/configuration/vision-and-search/#search).
+
+```yaml title="config.yaml"
+embeddings:
+  enabled: true
+  backend: clip                     # clip (768-dim CLIP ViT-L/14 ONNX) | ollama (nomic-embed-text)
+  model: openai-vit-l-14            # Use laion-vit-l-14 for Built-in AI Controller compatibility
+  auto_download: true               # Downloads the selected profile's ONNX weights once
+  quantization: fp32                # Required for LAION. OpenAI also supports int8 (low RAM) and fp16 (GPU).
+  lazy_text_model: true             # Load the CLIP text encoder on the first Find Anything / reverify query
+  text_model_idle_unload_seconds: 0 # >0 frees the idle text encoder again (reloads in <1s on next query)
+  threads: 4
+  max_objects_per_event: 8
+
+search:
+  language: en                # en | nl | de | fr | ru | auto
+  translation:
+    enabled: false
+    backend: dictionary       # none | dictionary | ollama
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `embeddings.enabled` | `true` | Turns Find Anything indexing and search on or off. |
+| `embeddings.model` | `openai-vit-l-14` | The CLIP profile. Use `laion-vit-l-14` for a [Built-in AI Controller](#built-in-ai-controller). |
+| `embeddings.quantization` | `fp32` | `int8` uses far less RAM on small hosts. `fp16` is for GPUs. LAION requires `fp32`. See [low-memory tuning](/docs/hardware/sizing/#low-memory-tuning). |
+| `embeddings.lazy_text_model` | `true` | Loads the CLIP text encoder on the first Find Anything or reverify query instead of at startup. |
+| `embeddings.text_model_idle_unload_seconds` | `0` | Above `0`, frees the idle text encoder again. It reloads in under a second on the next query. |
+| `embeddings.threads` | `4` | CPU threads for CLIP. |
+| `embeddings.max_objects_per_event` | `8` | Most object crops indexed per event. |
+| `embeddings.coreai_vision_model` | unset | Optional Core AI image encoder (`.aimodel` package) on macOS 27+ Apple Silicon, OpenAI `fp32` only. For Homebrew, `embeddings.coreai_python` points at a Python with `coreai-core` installed. See [Core AI CLIP](/docs/hardware/coreai-clip/). |
+| `search.language` | `en` | Query language: `en`, `nl`, `de`, `fr`, `ru` or `auto`. See [Search in other languages](/docs/features/languages/). |
+| `search.translation.enabled` | `false` | Translates Dutch, French, German or Russian visual terms to English before CLIP. |
+
+While an uncached semantic tag index builds in the background, Find Anything uses lexical tag matching (it matches Protect's tags by words). The same text embedding model is used throughout.
+
+## Troubleshooting [#troubleshooting]
+
+- **Find Anything returns no results:** Check the Keystone log for model download or search connection errors. Confirm the Protect console can reach Keystone on `5432/TCP`, that **Basic Understanding** (**Basic Object Recognition** on 7.3) is enabled, and that the camera has generated a new smart detection since adoption. Older events need [backfill](#backfill).
+- **The console is also the router (UDM / UCG):** Protect may connect to Keystone's PostgreSQL from the console's address on Keystone's VLAN instead of `controller.host`. Adoption and captions then work but Find Anything returns nothing, and the dashboard's **Find Anything** card reports **Protect can't reach database**. Add that address to `controller.trusted_peers` as described in [When the console is the router](/docs/networking/ports-and-vlans/#console-as-router).
+- **UniFi IPS blocks the search database:** UniFi intrusion prevention can drop Protect's connections to Keystone on `TCP 5432` even when a firewall rule allows them (signature 2010939, "ET SCAN Suspicious inbound to PostgreSQL port 5432"). Captions can still work while Find Anything returns nothing and the **Find Anything** card reports a database connection problem, such as "Protect stopped saving search results to Keystone's database." See [IPS](/docs/networking/ports-and-vlans/#ips) for the fix, then restart Keystone so Protect reconnects.
+- **The first search is slow:** with `lazy_text_model: true`, the first query loads the CLIP text encoder.
+- **Results right after a restart look thin:** while the semantic tag index loads, `search.semanticIndex.ready` is false and Find Anything falls back to lexical tag matching.
+- **Results changed after switching model profiles:** events indexed with the old profile won't match queries from the new one, and backfill doesn't re-index them. See [Built-in AI Controller](#built-in-ai-controller).

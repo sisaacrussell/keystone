@@ -50,7 +50,9 @@ services:
       # Enable if you want this AI Port to emit native face or license plate detections on its paired cameras:
       # KEYSTONE_FACES_ENABLED: "true"
       # KEYSTONE_LPR_ENABLED: "true"
-      # Optional status dashboard on this AI Port's LAN IP (no login; shows recent activity):
+      # Each standalone AI Port has an optional dashboard on its own LAN IP at :8088 (no login).
+      # It shows recent activity and only the cameras paired to this instance.
+      # The primary Keystone dashboard's AI Port camera list shows only its own pairings.
       KEYSTONE_WEB_ENABLED: ${KEYSTONE_AIPORT_WEB_ENABLED:-false}
       KEYSTONE_WEB_BIND_HOST: ${KEYSTONE_AIPORT_WEB_BIND_HOST:-0.0.0.0}
 
