@@ -114,6 +114,35 @@ def test_fork_builds_without_publishing():
         assert login["if"] == publish
 
 
+def test_pascal_publish_uses_the_checked_aio_image_only_on_fork_main():
+    path = ROOT / ".github/workflows/cuda12-pascal-test.yml"
+    workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+    assert workflow["on"]["push"]["branches"] == ["main"]
+    assert {"workflow_dispatch", "pull_request"} <= workflow["on"].keys()
+    assert workflow["permissions"] == {"contents": "read"}
+    build = workflow["jobs"]["build"]
+    assert "permissions" not in build
+    assert build["strategy"]["matrix"]["file"] == ["Dockerfile", "docker/Dockerfile.aio"]
+    publish = workflow["jobs"]["publish"]
+    assert publish["if"] == (
+        "github.repository == 'sisaacrussell/keystone' && github.ref == 'refs/heads/main' && "
+        "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')"
+    )
+    assert publish["permissions"] == {"contents": "read", "packages": "write"}
+    assert publish["env"]["IMAGE"] == "ghcr.io/sisaacrussell/keystone-aio:cuda-pascal"
+    assert publish["env"]["DOCKERFILE"] == "docker/Dockerfile.aio"
+    steps = publish["steps"]
+    assert steps[:len(build["steps"])] == build["steps"]
+    image = next(step["with"] for step in steps if step.get("uses") == "docker/build-push-action@v6")
+    assert image["file"] == "${{ env.DOCKERFILE }}"
+    assert image["target"] == "cuda12"
+    assert image["platforms"] == "linux/amd64"
+    assert image["tags"] == "${{ env.IMAGE }}"
+    assert image["load"] == "true" and "push" not in image
+    assert steps[-2]["uses"] == "docker/login-action@v3"
+    assert steps[-1]["run"] == 'docker push "$IMAGE"'
+
+
 def test_intel_build_caches_its_own_scope():
     intel = _build_step("intel")
     assert intel["cache-from"] == "type=gha,scope=${{ env.IMAGE }}-amd64-intel"

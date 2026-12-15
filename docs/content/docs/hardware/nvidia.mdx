@@ -24,8 +24,12 @@ CUDA needs an explicit `acceleration.provider: cuda` (or `KEYSTONE_ACCEL_PROVIDE
 
 ## Pascal builds for this fork [#pascal]
 
-The stock `cuda` target uses CUDA 13. For a Pascal GPU, build the fork's separate `cuda12` target on Linux amd64.
-Use a CUDA 12.8-compatible host driver and the NVIDIA Container Toolkit. From the fork checkout, choose one image.
+The stock `cuda` target uses CUDA 13. For a Pascal GPU, use the fork's separate `cuda12` target on Linux amd64.
+Use a CUDA 12.8-compatible host driver and the NVIDIA Container Toolkit. For Unraid, set **Repository** to `ghcr.io/sisaacrussell/keystone-aio:cuda-pascal`.
+The fork publishes this rolling tag after the image passes its CUDA checks on `main`.
+The Pascal workflow also supports manual publication from `main`.
+
+To build locally, choose one image from the fork checkout.
 
 ```bash
 # Standard image
@@ -34,7 +38,7 @@ docker build --target cuda12 -t keystone:cuda12 .
 docker build -f docker/Dockerfile.aio --target cuda12 -t keystone-aio:cuda12 .
 ```
 
-Select the local image and set `KEYSTONE_ACCEL_PROVIDER=cuda`. The fork's pull request checks load both images locally on the runner.
+Set `KEYSTONE_ACCEL_PROVIDER=cuda`. The fork's pull request checks load both images locally on the runner.
 They check library loading and dependencies. They do not publish images or test inference on a physical GPU.
 
 ## Docker Compose [#docker-compose]
@@ -65,7 +69,7 @@ Prebuilt `keystone-aio:latest-cuda` images are also published for amd64. Run the
 
 ### Unraid [#unraid]
 
-On Unraid, install the **Nvidia-Driver** plugin, use the `ghcr.io/seearms/keystone-aio:latest-cuda` image, add `--runtime=nvidia` to **Extra Parameters** and set **Acceleration provider** to `cuda`. See [GPU acceleration on Unraid](/docs/install/unraid/#gpu-acceleration) for the full steps.
+On Unraid, install the **Nvidia-Driver** plugin, use the [Pascal image](#pascal) or the stock `ghcr.io/seearms/keystone-aio:latest-cuda` image, add `--runtime=nvidia` to **Extra Parameters** and set **Acceleration provider** to `cuda`. See [GPU acceleration on Unraid](/docs/install/unraid/#gpu-acceleration) for the full steps.
 
 ## Native installs [#native-installs]
 
