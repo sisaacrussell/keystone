@@ -14,7 +14,9 @@ controller:
   search_port: 7443
   media_port: 7444
   control_profile: device-service   # "device-service" for Protect 7.3+, "ucp4" for strict subprotocol
-  auto_pin_tls: true                # Pins Protect's TLS SHA-256 certs on first connect
+  auto_pin_tls: true                # First-use pinning for channels outside tls_ca_channels
+  tls_ca_channels: []               # e.g. [search, api] or [control, search, api] for CA trust
+  # tls_hostname: nvr.example.org   # Certificate name when host is an IP. Use a concrete name.
   # api_key: ""                     # Optional Protect integration key for paired camera names
   # api_fingerprint: ""             # Optional SHA-256 pin for the console's HTTPS certificate on TCP 443
 

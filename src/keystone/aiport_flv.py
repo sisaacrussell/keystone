@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .aiport_camera_clock import MAX_PENDING_FRAMES, CameraClock
 from .control import join_cancelled_task
-from .tls import cert_fingerprint_sha256, normalize_fingerprint
+from .tls import cert_fingerprint_sha256, normalize_fingerprint, require_ca_context
 
 LOG = logging.getLogger(__name__)
 
@@ -1001,6 +1001,7 @@ class FlvStreamRelay:
         audio_retry_max_cooldown: float = DEFAULT_AUDIO_RETRY_MAX_COOLDOWN,
         client_ssl_context: ssl.SSLContext | None = None,
         expected_fingerprint: str | None = None,
+        ca_hostname: str | None = None,
         clock_offset_ms: Callable[[], int] | None = None,
         camera_clock: bool = False,
         local_consumers_wanted: Callable[[], bool] | None = None,
@@ -1032,6 +1033,9 @@ class FlvStreamRelay:
         self._next_audio_retry_mono = 0.0
         self._last_format_restart_mono: float | None = None
         self.client_ssl_context = client_ssl_context
+        if ca_hostname and expected_fingerprint is not None:
+            raise ValueError("Select either a fingerprint or CA verification")
+        self.ca_hostname = ca_hostname
         self.expected_fingerprint = (
             normalize_fingerprint(expected_fingerprint) if expected_fingerprint else None
         )
@@ -1381,13 +1385,19 @@ class FlvStreamRelay:
                 return
             host, port, encrypted = parse_flv_destination(sink.destination)
             ssl_ctx = self.client_ssl_context if encrypted else None
-            if encrypted and (ssl_ctx is None or not self.expected_fingerprint):
+            if encrypted and (ssl_ctx is None or not (self.expected_fingerprint or self.ca_hostname)):
                 raise ssl.SSLError(
                     "Encrypted FLV relay requires client_ssl_context and expected_fingerprint"
                 )
             async with asyncio.timeout(10.0):
-                reader, writer = await asyncio.open_connection(host, port, ssl=ssl_ctx)
-            if encrypted:
+                if encrypted and self.ca_hostname:
+                    require_ca_context(ssl_ctx)
+                    reader, writer = await asyncio.open_connection(
+                        host, port, ssl=ssl_ctx, server_hostname=self.ca_hostname
+                    )
+                else:
+                    reader, writer = await asyncio.open_connection(host, port, ssl=ssl_ctx)
+            if encrypted and not self.ca_hostname:
                 ssl_obj = writer.get_extra_info("ssl_object")
                 der = ssl_obj.getpeercert(binary_form=True) if ssl_obj is not None else None
                 if not der:

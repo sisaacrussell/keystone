@@ -356,35 +356,38 @@ class KeystoneRuntime:
             )
         ai_key = self.config.device.enabled
 
-        # Pin controller TLS fingerprints (control/media share :7442/:7444; search :7443 may differ)
         controller = self.config.controller
-        try:
-            control_fp, _ = await asyncio.to_thread(
-                load_or_pin_fingerprint,
-                self.config.state_dir,
-                "control",
-                controller.host,
-                controller.control_port,
-                configured_fingerprint=controller.control_fingerprint,
-                auto_pin=controller.auto_pin_tls,
-            )
-        except PeerCertificateError as exc:
-            endpoint = format_endpoint(controller.host, controller.control_port)
-            reason = str(exc.__cause__ or exc)
-            msg = (
-                f"Could not fetch UniFi Protect control TLS certificate from {endpoint} ({reason}). "
-                "Check controller.host (controller_ip in Home Assistant) and verify firewall rules "
-                f"allow TCP {controller.control_port} from Keystone to Protect (on a UniFi gateway "
-                "running Protect across VLANs, allow traffic to the Gateway zone / LAN Local, "
-                "not only inter-VLAN rules)."
-            )
-            LOG.error("%s", msg)
-            if isinstance(exc, TimeoutError):
-                raise TimeoutError(msg) from exc
-            raise PeerCertificateError(msg) from exc
+        control_ca = controller.ca_hostname("control")
+        control_fp = None
+        if not control_ca:
+            try:
+                control_fp, _ = await asyncio.to_thread(
+                    load_or_pin_fingerprint,
+                    self.config.state_dir,
+                    "control",
+                    controller.host,
+                    controller.control_port,
+                    configured_fingerprint=controller.control_fingerprint,
+                    auto_pin=controller.auto_pin_tls,
+                )
+            except PeerCertificateError as exc:
+                endpoint = format_endpoint(controller.host, controller.control_port)
+                reason = str(exc.__cause__ or exc)
+                msg = (
+                    f"Could not fetch UniFi Protect control TLS certificate from {endpoint} ({reason}). "
+                    "Check controller.host (controller_ip in Home Assistant) and verify firewall rules "
+                    f"allow TCP {controller.control_port} from Keystone to Protect (on a UniFi gateway "
+                    "running Protect across VLANs, allow traffic to the Gateway zone / LAN Local, "
+                    "not only inter-VLAN rules)."
+                )
+                LOG.error("%s", msg)
+                if isinstance(exc, TimeoutError):
+                    raise TimeoutError(msg) from exc
+                raise PeerCertificateError(msg) from exc
 
         search_fp: str | None = None
         client_ssl = None
+        search_ssl = None
         server_ssl = None
         if ai_key:
             assert self.store is not None
@@ -392,29 +395,33 @@ class KeystoneRuntime:
             cert_path, key_path = ensure_device_certificate(
                 self.config.state_dir, self.store.mac, self.config.device.advertise_ip
             )
-            client_ssl = build_client_ssl_context(cert_path, key_path)
+            client_ssl = build_client_ssl_context(cert_path, key_path, verify_ca=bool(control_ca))
             server_ssl = (
                 build_server_ssl_context(cert_path, key_path)
                 if self.config.device.mgmt_use_tls
                 else None
             )
             if self.config.embeddings.enabled:
-                try:
-                    search_fp, _ = await asyncio.to_thread(
-                        load_or_pin_fingerprint,
-                        self.config.state_dir,
-                        "search",
-                        self.config.controller.host,
-                        self.config.controller.search_port,
-                        configured_fingerprint=self.config.controller.search_fingerprint,
-                        auto_pin=self.config.controller.auto_pin_tls,
-                    )
-                except Exception as exc:
-                    LOG.warning(
-                        "Could not fetch search port :%d cert at startup (%s); will retry pinning when connecting",
-                        self.config.controller.search_port,
-                        exc,
-                    )
+                search_ca = controller.ca_hostname("search")
+                if bool(search_ca) != bool(control_ca):
+                    search_ssl = build_client_ssl_context(cert_path, key_path, verify_ca=bool(search_ca))
+                if not search_ca:
+                    try:
+                        search_fp, _ = await asyncio.to_thread(
+                            load_or_pin_fingerprint,
+                            self.config.state_dir,
+                            "search",
+                            controller.host,
+                            controller.search_port,
+                            configured_fingerprint=controller.search_fingerprint,
+                            auto_pin=controller.auto_pin_tls,
+                        )
+                    except Exception as exc:
+                        LOG.warning(
+                            "Could not fetch search port :%d cert at startup (%s); will retry pinning when connecting",
+                            self.config.controller.search_port,
+                            exc,
+                        )
                 # Warm up CLIP embedder in background or upfront so Find Anything answers immediately
                 await self.embedder.prepare()
 
@@ -487,6 +494,7 @@ class KeystoneRuntime:
                 self.vocab,
                 client_ssl_context=client_ssl,
                 search_fingerprint=search_fp,
+                search_ssl_context=search_ssl,
                 media_fingerprint=control_fp,
             )
 

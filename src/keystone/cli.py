@@ -97,6 +97,11 @@ def _cmd_trust(args: argparse.Namespace) -> int:
     if cfg.controller.api_key or api_pin:
         channels.append(("api", PROTECT_API_PORT, api_pin))
     for channel, port, explicit in channels:
+        name = cfg.controller.ca_hostname(channel)
+        if name and not explicit:
+            der = fetch_peer_certificate_der(cfg.controller.host, port, ca_hostname=name)
+            print(f"{channel} ({cfg.controller.host}:{port}) CA verified for {name} SHA-256: {cert_fingerprint_sha256(der)}")
+            continue
         der = fetch_peer_certificate_der(cfg.controller.host, port)
         fp = cert_fingerprint_sha256(der)
         print(f"{channel} ({cfg.controller.host}:{port}) SHA-256: {fp}")
@@ -477,9 +482,14 @@ def _cmd_reset_adoption(args: argparse.Namespace) -> int:
     print("Preserved models, face gallery, and activity history.")
     _warn_static_macs()
     if cfg is not None and clear_tls_pins and not cfg.controller.auto_pin_tls:
-        missing_control = not cfg.controller.control_fingerprint
-        missing_search = cfg.device.enabled and cfg.embeddings.enabled and not cfg.controller.search_fingerprint
-        missing_api = cfg.aiport.enabled and cfg.controller.api_key and not cfg.controller.api_fingerprint
+        controller = cfg.controller
+        missing_control = not (controller.control_fingerprint or controller.ca_hostname("control"))
+        missing_search = cfg.device.enabled and cfg.embeddings.enabled and not (
+            controller.search_fingerprint or controller.ca_hostname("search")
+        )
+        missing_api = cfg.aiport.enabled and controller.api_key and not (
+            controller.api_fingerprint or controller.ca_hostname("api")
+        )
         if missing_control or missing_search or missing_api:
             trust_parts: list[str] = []
             if args.state_dir:

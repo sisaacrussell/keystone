@@ -29,11 +29,41 @@ The UniFi Protect console Keystone connects to.
 | `search_port` | `7443` | `KEYSTONE_CONTROLLER_SEARCH_PORT` | Find Anything NL Search WebSocket |
 | `media_port` | `7444` | `KEYSTONE_CONTROLLER_MEDIA_PORT` | Media export downloads and RAM callbacks |
 | `control_profile` | `device-service` | `KEYSTONE_CONTROLLER_PROFILE` | `device-service` for Protect 7.3+, `ucp4` for the strict subprotocol |
-| `auto_pin_tls` | `true` | `KEYSTONE_CONTROLLER_AUTO_PIN_TLS` | Pins Protect's TLS SHA-256 certificates on first connect when no fingerprint is pinned yet. With `false`, run [`keystone trust --pin`](/docs/reference/cli/#trust) before starting. |
+| `tls_ca_channels` | `[]` | `KEYSTONE_CONTROLLER_TLS_CA_CHANNELS` | Channels that verify the certificate chain and server name on each new TLS connection. Use a YAML list or comma-separated environment value. |
+| `tls_hostname` | empty | `KEYSTONE_CONTROLLER_TLS_HOSTNAME` | Expected DNS name for CA verification and TLS SNI. Defaults to `controller.host`. |
+| `auto_pin_tls` | `true` | `KEYSTONE_CONTROLLER_AUTO_PIN_TLS` | Pins a channel on first use when it has no fingerprint and does not use CA verification. With `false`, run [`keystone trust --pin`](/docs/reference/cli/#trust) before starting. |
 | `control_fingerprint` | empty | `KEYSTONE_CONTROLLER_FINGERPRINT` | Expected SHA-256 of the control/media certificate (`7442`/`7444`) |
 | `search_fingerprint` | empty | `KEYSTONE_CONTROLLER_SEARCH_FINGERPRINT` | Expected SHA-256 of the search certificate (`7443`) |
 | `api_key` | empty | `KEYSTONE_CONTROLLER_API_KEY` | Optional Protect integration API key for paired camera names. Create it under **Integrations** in Protect with read access to the paired cameras. Keystone refreshes the camera list every five minutes over HTTPS on TCP `443`. |
 | `api_fingerprint` | empty | `KEYSTONE_CONTROLLER_API_FINGERPRINT` | Optional SHA-256 pin for the console's HTTPS certificate on TCP `443`, which can differ from Protect's. Keystone pins it on first use by default; set an independently verified fingerprint to verify the first connection too. |
+
+### Renewable controller certificates [#renewable-certificates]
+
+Choose CA verification for channels where the console presents a certificate from a trusted issuer.
+For example, if search and the API use a public certificate and control uses a self-signed certificate, use these settings.
+
+```yaml
+controller:
+  host: 192.0.2.10
+  tls_hostname: nvr.example.org
+  tls_ca_channels: [search, api]
+```
+
+- `control` covers control and media (7442 and 7444), AI Port uploads and encrypted FLV relays.
+- `search` covers Find Anything (7443).
+- `api` covers the Protect integration API (443).
+
+Use `[control, search, api]` when all three present trusted certificates for the same name.
+Keystone connects to the configured address. Use the actual DNS name covered by the certificate, even for a wildcard certificate.
+The name does not need to resolve when `host` is an IP address.
+
+An explicit fingerprint in YAML or the environment takes precedence. Remove that override to allow renewal.
+CA verification ignores old pin files and leaves them intact. Removing a channel from the list restores the previous pin policy.
+Restart Keystone after changing the configuration. New connections accept valid renewals without a restart.
+A wrong name, expired certificate, or untrusted chain stops the connection. Keystone never falls back to first-use pinning on a CA channel.
+
+Offline verification uses the local trust store and system clock. The console must serve the required intermediate certificates.
+Use [keystone trust](/docs/reference/cli/#trust) to check the configured channels.
 
 Pinned fingerprints are stored as `<state_dir>/controller-control.sha256`, `controller-search.sha256` and `controller-api.sha256`. See [camera names](/docs/features/third-party-cameras/#camera-names), [trusted peers](/docs/install/docker/#trusted-peers) and [console as router](/docs/networking/ports-and-vlans/#console-as-router).
 

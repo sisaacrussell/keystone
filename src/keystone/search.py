@@ -25,7 +25,7 @@ from .ram_tags import RamTagVocabulary
 from .search_translation import OllamaTranslator
 from .semantic_search import SemanticTagIndex
 from .temporal import parse_time_window
-from .tls import PinnedTCPConnector, load_or_pin_fingerprint
+from .tls import ControllerTCPConnector, load_or_pin_fingerprint
 from .ucp4 import MAX_RECORD_BYTES, decode_message, make_response
 
 __all__ = ["SearchService", "parse_time_window"]
@@ -50,7 +50,8 @@ class SearchService:
         *,
         client_ssl_context: ssl.SSLContext,
         search_fingerprint: str | None,
-        media_fingerprint: str,
+        media_fingerprint: str | None,
+        search_ssl_context: ssl.SSLContext | None = None,
         semantic_index: SemanticTagIndex | None = None,
     ) -> None:
         self.config = config
@@ -63,6 +64,7 @@ class SearchService:
         self.embedder = embedder
         self.vocab = vocab
         self.client_ssl_context = client_ssl_context
+        self.search_ssl_context = search_ssl_context or client_ssl_context
         self.search_fingerprint = search_fingerprint
         self.media_fingerprint = media_fingerprint
 
@@ -87,6 +89,10 @@ class SearchService:
         self.image_queries_served = 0
 
     @property
+    def search_ca(self) -> str | None:
+        return self.config.controller.ca_hostname("search")
+
+    @property
     def search_url(self) -> str:
         host = self.config.controller.host
         if ":" in host and not host.startswith("["):
@@ -94,11 +100,12 @@ class SearchService:
         return f"wss://{host}:{self.config.controller.search_port}/wss/nl-search/v1"
 
     def _ensure_search_session(self) -> aiohttp.ClientSession:
-        assert self.search_fingerprint is not None
+        assert self.search_fingerprint is not None or self.search_ca
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(
-                connector=PinnedTCPConnector(
-                    ssl_context=self.client_ssl_context,
+                connector=ControllerTCPConnector(
+                    ssl_context=self.search_ssl_context,
+                    ca_hostname=self.search_ca,
                     expected_fingerprint=self.search_fingerprint,
                 ),
                 timeout=aiohttp.ClientTimeout(total=None, sock_connect=15),
@@ -141,12 +148,13 @@ class SearchService:
             if self._task is not None or not self.config.embeddings.enabled:
                 return
             self._stopping = False
-            if self.search_fingerprint is not None:
+            if self.search_fingerprint is not None or self.search_ca:
                 self._ensure_search_session()
             self._media_session = aiohttp.ClientSession(
-                connector=PinnedTCPConnector(
+                connector=ControllerTCPConnector(
                     ssl_context=self.client_ssl_context,
                     expected_fingerprint=self.media_fingerprint,
+                    ca_hostname=self.config.controller.ca_hostname("control"),
                 ),
                 timeout=aiohttp.ClientTimeout(total=20),
             )
@@ -188,7 +196,7 @@ class SearchService:
                 continue
             self._connected_at = None
             try:
-                if self.search_fingerprint is None:
+                if self.search_fingerprint is None and not self.search_ca:
                     self.search_fingerprint, _ = await asyncio.to_thread(
                         load_or_pin_fingerprint,
                         self.config.state_dir,

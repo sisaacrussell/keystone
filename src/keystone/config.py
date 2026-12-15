@@ -121,6 +121,14 @@ class ControllerConfig:
     trusted_peers: list[str] = field(default_factory=list)
     api_key: str = field(default="", repr=False)  # Optional Protect integration API key for camera names
     api_fingerprint: str = ""  # UniFi OS HTTPS (443) can use a different cert from Protect
+    tls_ca_channels: list[str] = field(default_factory=list)
+    tls_hostname: str = ""
+
+    def ca_hostname(self, channel: str) -> str | None:
+        """Control, media and encrypted relays share a trust policy."""
+        if channel not in self.tls_ca_channels or getattr(self, f"{channel}_fingerprint"):
+            return None
+        return self.tls_hostname or self.host.strip("[]")
 
 
 @dataclass
@@ -663,6 +671,14 @@ class Config:
                 f"(got {self.controller.control_profile!r})"
             )
         self.controller.control_profile = profile
+        channels = self.controller.tls_ca_channels
+        if not isinstance(channels, list) or any(
+            ch not in ("control", "search", "api") for ch in channels
+        ):
+            raise ValueError("controller.tls_ca_channels must be a list of control, search, api")
+        name = self.controller.tls_hostname
+        if not isinstance(name, str) or (name and not re.fullmatch(r"[A-Za-z0-9.-]+", name)):
+            raise ValueError("controller.tls_hostname must be a concrete DNS name without a port")
         try:
             self.controller.trusted_peers = normalize_trusted_peers(self.controller.trusted_peers)
         except ValueError as exc:
@@ -1407,6 +1423,8 @@ def load_config(
         ("CONTROLLER_SEARCH_FINGERPRINT", cfg.controller, "search_fingerprint", str),
         ("CONTROLLER_API_KEY", cfg.controller, "api_key", str),
         ("CONTROLLER_API_FINGERPRINT", cfg.controller, "api_fingerprint", str),
+        ("CONTROLLER_TLS_CA_CHANNELS", cfg.controller, "tls_ca_channels", _as_str_list),
+        ("CONTROLLER_TLS_HOSTNAME", cfg.controller, "tls_hostname", str),
         ("CONTROLLER_AUTO_PIN_TLS", cfg.controller, "auto_pin_tls", _as_bool),
         ("DEVICE_ENABLED", cfg.device, "enabled", _as_bool),
         ("DEVICE_HOSTNAME", cfg.device, "hostname", str),

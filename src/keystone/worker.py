@@ -104,7 +104,7 @@ from .stt import (
     export_start_ms,
     extract_audio,
 )
-from .tls import PinnedTCPConnector
+from .tls import ControllerTCPConnector
 from .vlm import VisionClient
 
 if TYPE_CHECKING:
@@ -1591,7 +1591,7 @@ class WorkerService:
         notifier: EventNotifier,
         *,
         client_ssl_context: ssl.SSLContext,
-        media_fingerprint: str,
+        media_fingerprint: str | None,
         faces: FaceRecognizer | None = None,
         enhancer: FaceEnhancer | None = None,
         stt: Transcriber | None = None,
@@ -3129,9 +3129,10 @@ class WorkerService:
         if self._tasks:
             return
         self._session = aiohttp.ClientSession(
-            connector=PinnedTCPConnector(
+            connector=ControllerTCPConnector(
                 ssl_context=self.client_ssl_context,
                 expected_fingerprint=self.media_fingerprint,
+                ca_hostname=self.config.controller.ca_hostname("control"),
             ),
             timeout=aiohttp.ClientTimeout(total=90, sock_connect=15),
         )

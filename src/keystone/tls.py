@@ -121,16 +121,15 @@ def build_server_ssl_context(cert_path: Path, key_path: Path) -> ssl.SSLContext:
     return ctx
 
 
-def fetch_peer_certificate_der(host: str, port: int, *, timeout: float = 10.0) -> bytes:
+def fetch_peer_certificate_der(
+    host: str, port: int, *, timeout: float = 10.0, ca_hostname: str | None = None
+) -> bytes:
     """Connect over TLS without HTTP requests and return the peer leaf DER bytes."""
     endpoint = format_endpoint(host, port)
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx = controller_context(verify_ca=ca_hostname is not None)
     try:
         with socket.create_connection((host, port), timeout=timeout) as raw_sock:
-            with ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
+            with ctx.wrap_socket(raw_sock, server_hostname=ca_hostname or host) as tls_sock:
                 der = tls_sock.getpeercert(binary_form=True)
                 if not der:
                     raise PeerCertificateError(f"Peer {endpoint} presented no TLS certificate")
@@ -192,26 +191,60 @@ def load_or_pin_fingerprint(
     return actual, pem_file
 
 
-def build_client_ssl_context(cert_path: Path, key_path: Path) -> ssl.SSLContext:
-    """Client SSLContext with device mTLS cert; peer verification is enforced by SHA-256 pin."""
+def controller_context(*, verify_ca: bool) -> ssl.SSLContext:
+    if verify_ca:
+        ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.hostname_checks_common_name = False
+        return ctx
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname = False
-    # Self-signed Protect console certs are authenticated strictly via SHA-256 pin
-    # inside PinnedTCPConnector before any HTTP/WebSocket bytes are transmitted.
+    # The connector checks the exact leaf before sending application data.
     ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def build_client_ssl_context(
+    cert_path: Path, key_path: Path, *, verify_ca: bool = False
+) -> ssl.SSLContext:
+    """Both trust policies keep the device identity for mutual TLS."""
+    ctx = controller_context(verify_ca=verify_ca)
     ctx.load_cert_chain(str(cert_path), str(key_path))
     return ctx
 
 
-class PinnedTCPConnector(aiohttp.TCPConnector):
-    """aiohttp connector that enforces an exact peer leaf SHA-256 fingerprint."""
+def require_ca_context(ctx: ssl.SSLContext) -> None:
+    if ctx.verify_mode != ssl.CERT_REQUIRED or not ctx.check_hostname:
+        raise ValueError("CA trust requires chain and hostname verification")
 
-    def __init__(self, *, ssl_context: ssl.SSLContext, expected_fingerprint: str, **kwargs):
-        self._expected_fp = normalize_fingerprint(expected_fingerprint)
+
+class ControllerTCPConnector(aiohttp.TCPConnector):
+    """Authenticate the peer before HTTP or WebSocket traffic on every new connection."""
+
+    def __init__(
+        self,
+        *,
+        ssl_context: ssl.SSLContext,
+        expected_fingerprint: str | None,
+        ca_hostname: str | None = None,
+        **kwargs,
+    ):
+        if ca_hostname:
+            require_ca_context(ssl_context)
+            if expected_fingerprint is not None:
+                raise ValueError("Select either a fingerprint or CA verification")
+        else:
+            self._expected_fp = normalize_fingerprint(expected_fingerprint or "")
+        self._ca_hostname = ca_hostname
         super().__init__(ssl=ssl_context, **kwargs)
 
     async def _wrap_create_connection(self, *args, **kwargs):
+        if self._ca_hostname:
+            if kwargs.get("ssl") is not self._ssl:
+                raise ssl.SSLError("Controller requires the configured TLS context")
+            kwargs["server_hostname"] = self._ca_hostname
+            return await super()._wrap_create_connection(*args, **kwargs)
         transport, protocol = await super()._wrap_create_connection(*args, **kwargs)
         ssl_obj = transport.get_extra_info("ssl_object")
         if ssl_obj is None:
