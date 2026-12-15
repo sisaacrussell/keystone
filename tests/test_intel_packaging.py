@@ -58,7 +58,7 @@ def test_intel_install_script_drivers_only_mode():
 
 
 @pytest.mark.parametrize("variant", ["intel", "cuda"])
-def test_gpu_workflow_builds_only_amd64_and_pushes_only_outside_prs(variant):
+def test_gpu_workflow_builds_amd64_and_publishes_only_from_upstream(variant):
     workflow = yaml.load((ROOT / ".github/workflows/docker.yml").read_text(), Loader=yaml.BaseLoader)
     assert "pull_request" in workflow["on"]
     images = workflow["jobs"]["image"]["strategy"]["matrix"]
@@ -86,7 +86,7 @@ def test_gpu_workflow_builds_only_amd64_and_pushes_only_outside_prs(variant):
     assert build["target"] == variant
     assert build["platforms"] == "linux/amd64"
     assert build["tags"] == "${{ steps.meta.outputs.tags }}"
-    assert build["push"] == "${{ github.event_name != 'pull_request' }}"
+    assert build["push"] == "${{ github.repository == 'seeARMS/keystone' && github.event_name != 'pull_request' }}"
 
 
 def _build_step(job):
@@ -95,6 +95,23 @@ def _build_step(job):
         step["with"] for step in workflow["jobs"][job]["steps"]
         if step.get("uses") == "docker/build-push-action@v6"
     )
+
+
+def test_fork_builds_without_publishing():
+    def jobs(name):
+        path = ROOT / ".github/workflows" / f"{name}.yml"
+        return yaml.load(path.read_text(), Loader=yaml.BaseLoader)["jobs"]
+
+    upstream = "github.repository == 'seeARMS/keystone' &&"
+    publish = f"{upstream} github.event_name != 'pull_request'"
+    assert jobs("release")["release"]["if"].startswith(upstream)
+    assert upstream in jobs("docs")["docs"]["env"]["DEPLOY"]
+    docker = jobs("docker")
+    assert docker["merge"]["if"] == publish
+    assert "push=${{ " + publish + " }}" in _build_step("image")["outputs"]
+    for name in ("image", "intel", "cuda"):
+        login = next(step for step in docker[name]["steps"] if step.get("uses") == "docker/login-action@v3")
+        assert login["if"] == publish
 
 
 def test_intel_build_caches_its_own_scope():

@@ -28,7 +28,7 @@ jobs:
       run:
         working-directory: docs
     env:
-      DEPLOY: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.CLOUDFLARE_API_TOKEN != '' }}
+      DEPLOY: ${{ github.repository == 'seeARMS/keystone' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.CLOUDFLARE_API_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
         with:
