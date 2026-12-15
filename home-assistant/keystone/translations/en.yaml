@@ -2,21 +2,40 @@ configuration:
   controller_ip:
     name: Protect console IP
     description: The LAN IPv4 address of your UniFi Protect console.
+  trusted_peers:
+    name: Trusted peer IPs
+    description: >-
+      Optional comma-separated extra IP addresses or CIDRs allowed to adopt and query PostgreSQL
+      (for example a UniFi gateway's IP on Home Assistant's VLAN). Leave blank if Protect connects
+      directly from the Protect console IP.
   memory_profile:
     name: Memory profile
     description: >-
       Full uses full-precision search models and about 1.5 GB more RAM. Balanced (default) uses less memory with
       int8 search. Lite also reduces AI Port memory and CPU use at a possible cost to detection
       accuracy, and unloads the search text model after five idle minutes.
+  embeddings_model:
+    name: Find Anything model
+    description: >-
+      OpenAI is the default. Select LAION for compatibility with a Built-in AI Controller.
+      LAION requires full-precision weights with every memory profile. Switching models
+      requires re-indexing older Keystone events for them to match the new model.
+  acceleration:
+    name: Hardware acceleration
+    description: >-
+      Optional. Leave unset to use /data/config.yaml (auto by default). Auto uses an Intel GPU for
+      models (OpenVINO) and an Intel or AMD GPU for AI Port video (VA-API), falling back to CPU
+      when unavailable. CPU runs all models on the CPU while keeping VA-API video decode. Disabled
+      turns off GPU acceleration for both models and video.
   vision_provider:
     name: Vision provider
-    description: Choose a provider for optional event descriptions.
+    description: Choose a provider for optional event descriptions. openvino runs a built-in model on this machine (amd64; Intel GPU or CPU) with no separate server.
   vision_base_url:
     name: Vision endpoint
     description: Set the base URL of your local vision API. Leave blank to skip descriptions with Ollama, or to use the public OpenAI or Anthropic endpoint.
   vision_model:
     name: Vision model
-    description: The model ID served by your vision provider. Ollama defaults to qwen3.5:9b.
+    description: The model ID served by your vision provider. Ollama defaults to qwen3.5:9b. For openvino, choose qwen3-vl-2b, qwen3-vl-4b (default) or qwen3-vl-8b.
   vision_api_key:
     name: Vision API key
     description: Required for OpenAI and Anthropic. Optional for OpenAI-compatible endpoints that use bearer tokens.
@@ -35,3 +54,8 @@ configuration:
   ai_port:
     name: AI Port
     description: Enable a virtual AI Port for paired cameras. Free TCP port 443 on the Home Assistant OS host before enabling.
+  backfill_older_events:
+    name: Backfill older events
+    description: >-
+      Index events recorded before Keystone was adopted so Find Anything can search them. Requires Protect 7.3.74
+      or later. A large recording history can take hours. New events are processed first.

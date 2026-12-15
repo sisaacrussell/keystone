@@ -6,7 +6,9 @@ from __future__ import annotations
 import hashlib
 import io
 import math
+import os
 import zipfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +17,13 @@ import pytest
 from PIL import Image, ImageDraw, ImageFilter
 
 from keystone import face as face_mod
-from keystone.config import Config, FacesConfig
+from keystone.config import (
+    CameraContextConfig,
+    Config,
+    FacesConfig,
+    load_config,
+    normalize_face_scan_rotations,
+)
 from keystone.face import (
     ARCFACE_TEMPLATE,
     FaceAnalyzer,
@@ -24,6 +32,7 @@ from keystone.face import (
     FaceGallery,
     FaceMatch,
     FaceModelSpec,
+    FaceRecognizer,
     Identity,
     PersonScore,
     ScrfdDetector,
@@ -36,7 +45,11 @@ from keystone.face import (
     extract_native_identities,
     face_sharpness,
     invert_affine,
+    iou_xyxy,
     laplacian_variance,
+    map_rotated_detection,
+    rotate_image_cw,
+    rotated_face_sharpness,
     select_reference_face,
     summarize_matches,
 )
@@ -470,6 +483,27 @@ def test_gallery_cache_reuses_embeddings_and_refreshes_on_change(gallery_setup):
     assert analyzer.embed_calls > first_calls + 1
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read a cache with mode 000")
+def test_gallery_reembeds_if_cache_is_unreadable(gallery_setup, caplog):
+    cfg, analyzer, _gdir, _alice, _bob = gallery_setup
+    original = FaceGallery(cfg, analyzer)
+    original.sync()
+    first_calls = analyzer.embed_calls
+    cache = original.cache_path
+    assert not any(str(cache) in record.message for record in caplog.records)
+    cache.chmod(0o000)
+    gallery = FaceGallery(cfg, analyzer)
+    try:
+        assert gallery.sync() is True
+    finally:
+        cache.chmod(0o600)
+    assert analyzer.embed_calls == 2 * first_calls
+    assert gallery.stats()["perPerson"] == {"Alice": 3, "Bob": 2}
+    warnings = [record for record in caplog.records if str(cache) in record.message]
+    assert len(warnings) == 1
+    assert warnings[0].levelname == "WARNING"
+
+
 def test_gallery_matches_household_and_rejects_strangers(gallery_setup):
     cfg, analyzer, _gdir, alice, bob = gallery_setup
     g = FaceGallery(cfg, analyzer)
@@ -662,7 +696,7 @@ class _FakeRecognizer:
         self.script: list[FaceEventResult] = []
         self.calls: list[list] = []
 
-    async def analyze_frames(self, frames):
+    async def analyze_frames(self, frames, *, rotations=()):
         self.calls.append(list(frames))
         return self.script.pop(0) if self.script else FaceEventResult(frames_scanned=len(frames))
 
@@ -711,6 +745,7 @@ class _Vision:
         hint="",
         summary_only=False,
         people=None,
+        vehicles=None,
         focus_objects=None,
     ):
         from keystone.vlm import VisionResult
@@ -719,6 +754,7 @@ class _Vision:
             {
                 "hint": hint,
                 "people": list(people or []),
+                "vehicles": list(vehicles or []),
                 "summary": summary_only,
                 "focus_objects": list(focus_objects or []),
             }
@@ -971,12 +1007,605 @@ async def test_native_vehicle_name_is_captioned_but_never_seeds_person_propagati
     job = _job("gate", "ev1", 1_000_000)
     job.payload["vehicleMeta"] = [{"ts": 1_000_500, "roi": {"trackerId": 9, "objectType": "vehicle",
                                                             "matchedName": "Alice's Car"}}]
+    vision.reply = "Alice's Car pulls into the driveway."
     embedder.current = "gate"
     await worker._run_recognize_keyframes(job)
-    assert vision.calls[-1]["people"] == ["Alice's Car (vehicle identified by UniFi Protect license plate)"]
+    assert vision.calls[-1]["people"] == []
+    assert vision.calls[-1]["vehicles"] == ["Alice's Car (vehicle identified by UniFi Protect license plate)"]
     assert notifier.calls[-1]["identities"][0]["kind"] == "vehicle"
-    assert worker.recent_events[0]["description"] == "Alice's Car walks to the door."
+    assert worker.recent_events[0]["description"] == "Alice's Car pulls into the driveway."
+    perception = worker.recent_events[0]["perception"]
+    assert perception["schema_version"] == "1"
+    assert perception["caption"] == "Alice's Car pulls into the driveway."
+    assert perception["tags"] == worker.recent_events[0]["tags"]
+    assert notifier.calls[-1]["perception"] == perception
     assert all(s.identities == () for s in worker._recent_sightings)
+    vision.reply = "A person walks to the door."
     embedder.current = "kitchen"
     await worker._run_recognize_keyframes(_job("kitchen", "ev2", 1_020_000))
     assert vision.calls[-1]["people"] == []
+
+
+# ----------------------------------------------------------------------------- rotated face scans
+
+
+@pytest.mark.parametrize("degrees", [30, 45, 60, 90, -45, -60, -90, 135, 180])
+def test_rotate_image_cw_inverse_maps_pixels_back_accurately(degrees: int):
+    w, h = 420, 300
+    tx, ty = 137, 93
+    arr = np.zeros((h, w, 3), dtype=np.uint8)
+    arr[ty - 1 : ty + 2, tx - 1 : tx + 2] = 255
+    rot, inv = rotate_image_cw(Image.fromarray(arr), degrees)
+    rarr = np.asarray(rot)[:, :, 0].astype(np.float64)
+    ys, xs = np.nonzero(rarr > 10)
+    weights = rarr[ys, xs]
+    rx = float(np.sum((xs + 0.5) * weights) / np.sum(weights))
+    ry = float(np.sum((ys + 0.5) * weights) / np.sum(weights))
+    mapped = apply_affine(inv, np.array([[rx, ry]]))[0]
+    tol = 1e-6 if degrees % 90 == 0 else 0.1
+    assert math.hypot(mapped[0] - (tx + 0.5), mapped[1] - (ty + 0.5)) < tol
+
+
+def test_map_rotated_detection_preserves_box_scale_and_yaw():
+    src = Image.new("RGB", (640, 480))
+    # Exact 90-deg transpose swaps width and height without distortion.
+    _, inv90 = rotate_image_cw(src, 90)
+    mapped = map_rotated_detection(
+        np.array([100.0, 200.0, 200.0, 320.0]),
+        ARCFACE_TEMPLATE + np.array([100.0, 200.0]),
+        inv90,
+        src.size,
+    )
+    assert mapped is not None
+    box90, kps90 = mapped
+    assert np.allclose(box90, [200.0, 280.0, 320.0, 380.0])
+    assert estimate_yaw(kps90) == pytest.approx(estimate_yaw(ARCFACE_TEMPLATE), abs=1e-6)
+
+    # At 45 deg, a 100x100 face box stays 100x100 (inscribed ellipse avoids sqrt(2) inflation).
+    rot45, inv45 = rotate_image_cw(src, 45)
+    cx, cy = rot45.size[0] / 2.0, rot45.size[1] / 2.0
+    mapped45 = map_rotated_detection(
+        np.array([cx - 50.0, cy - 50.0, cx + 50.0, cy + 50.0]),
+        ARCFACE_TEMPLATE + np.array([cx - 56.0, cy - 56.0]),
+        inv45,
+        src.size,
+    )
+    assert mapped45 is not None
+    box45, kps45 = mapped45
+    assert box45[2] - box45[0] == pytest.approx(100.0, abs=1e-6)
+    assert box45[3] - box45[1] == pytest.approx(100.0, abs=1e-6)
+    assert estimate_yaw(kps45) == pytest.approx(estimate_yaw(ARCFACE_TEMPLATE), abs=1e-6)
+
+
+def test_camera_face_scan_rotations_config_parsing_and_validation(tmp_path: Path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        f"state_dir: {tmp_path}\n"
+        "device:\n  advertise_ip: 127.0.0.1\n"
+        "cameras:\n"
+        "  cam_default:\n"
+        "    name: Entry\n"
+        "  cam_shorthand: Front doorway\n"
+        "  cam_corner:\n"
+        "    name: Ceiling Corner\n"
+        "    face_scan_rotations: [0, 60, 90, 60, -180]\n"
+        "  cam_single:\n"
+        "    face_scan_rotations: -90\n",
+        encoding="utf-8",
+    )
+    loaded = load_config(cfg_path, use_env=False)
+    assert loaded.cameras["cam_default"].face_scan_rotations == []
+    assert loaded.cameras["cam_shorthand"].face_scan_rotations == []
+    assert loaded.cameras["cam_corner"].face_scan_rotations == [60, 90, 180]
+    assert loaded.cameras["cam_single"].face_scan_rotations == [-90]
+
+    for bad in (True, [True], [45.5], ["90"], [181], [-181], [30, 60, 90, 120, 150], {"angle": 90}):
+        with pytest.raises(ValueError, match="face_scan_rotations"):
+            normalize_face_scan_rotations(bad)
+
+    prog = Config(state_dir=tmp_path)
+    prog.device.advertise_ip = "127.0.0.1"
+    prog.cameras["cam_bad"] = CameraContextConfig(face_scan_rotations=[270])
+    with pytest.raises(ValueError, match=r"cameras\.cam_bad\.face_scan_rotations"):
+        prog.resolve_defaults()
+
+
+def test_face_analyzer_default_rotations_off_and_quality_preserving_nms():
+    bad_kps = ARCFACE_TEMPLATE.copy()
+    bad_kps[2, 0] += 60.0  # nose way off eye axis -> |yaw| > max_yaw
+
+    class _StubDetector:
+        def __init__(self, *, unrotated_conflict: bool = False) -> None:
+            self.sizes: list[tuple[int, int]] = []
+            self.unrotated_conflict = unrotated_conflict
+
+        def detect(self, image: Image.Image, *, score_threshold: float = 0.5):
+            self.sizes.append(image.size)
+            if image.size == (640, 480):
+                frontal = (
+                    np.array([200.0, 150.0, 312.0, 262.0]),
+                    0.82,
+                    ARCFACE_TEMPLATE + [200.0, 150.0],
+                )
+                if self.unrotated_conflict:
+                    # Overlapping higher-scoring profile candidate on the 0-deg pass.
+                    profile = (
+                        np.array([200.0, 150.0, 312.0, 262.0]),
+                        0.90,
+                        bad_kps + [200.0, 150.0],
+                    )
+                    return [frontal, profile]
+                return [frontal]
+            # Rotated 90-deg pass returns higher raw score (0.90) at the same spot but extreme profile yaw.
+            return [(np.array([218.0, 200.0, 330.0, 312.0]), 0.90, bad_kps + [218.0, 200.0])]
+
+    cfg = FacesConfig(enabled=True, min_det_score=0.80, min_face_px=40, max_yaw=0.75)
+    analyzer = FaceAnalyzer(cfg)
+    arr = np.full((480, 640, 3), 128, dtype=np.uint8)
+    arr[150:262, 200:312] = _textured_patch(112, 112)
+    img = Image.fromarray(arr)
+
+    # Default (rotations=()): single 0-deg pass only, preserving pure score-only NMS sorting
+    # even when a higher-scoring overlapping candidate fails the yaw gate.
+    unrot_stub = _StubDetector(unrotated_conflict=True)
+    analyzer.detector = unrot_stub  # type: ignore[assignment]
+    default_dets = analyzer.detect(img)
+    assert unrot_stub.sizes == [(640, 480)]
+    assert len(default_dets) == 1
+    assert default_dets[0].score == pytest.approx(0.90)
+    assert abs(default_dets[0].yaw) > cfg.max_yaw
+
+    # With rotations=(90,): 0-deg and 90-deg both run, and the valid frontal detection wins
+    # over the overlapping profile detection despite the profile detection's higher raw score.
+    rot_stub = _StubDetector()
+    analyzer.detector = rot_stub  # type: ignore[assignment]
+    rot_dets = analyzer.detect(img, rotations=(90,))
+    assert rot_stub.sizes == [(640, 480), (480, 640)]
+    assert len(rot_dets) == 1
+    assert rot_dets[0].score == pytest.approx(0.82)
+    assert abs(rot_dets[0].yaw) <= cfg.max_yaw
+
+
+def _textured_patch(width: int, height: int, step: int = 4) -> np.ndarray:
+    """High-contrast block pattern that stays well above min_sharpness after 3x3 smoothing."""
+    yy, xx = np.indices((height, width))
+    vals = np.where(((xx // step) + (yy // step)) % 2 == 0, 220, 40).astype(np.uint8)
+    return np.repeat(vals[:, :, None], 3, axis=2)
+
+
+def test_rotated_nms_checks_source_sharpness_before_suppressing_overlap():
+    """Blurry higher-score rotated candidate at ~0.60 IoU must not suppress a sharp 0-deg face."""
+    arr = np.full((480, 640, 3), 128, dtype=np.uint8)
+    sharp_box = np.array([200.0, 150.0, 300.0, 250.0], dtype=np.float64)
+    blurry_box = np.array([225.0, 150.0, 325.0, 250.0], dtype=np.float64)
+    # Place texture inside sharp_box's 10% inset [210..290] but outside blurry_box's [235..315].
+    arr[160:240, 210:234] = _textured_patch(24, 80)
+    img = Image.fromarray(arr)
+
+    cfg = FacesConfig(enabled=True, min_det_score=0.60, min_face_px=40, max_yaw=0.75, min_sharpness=15.0)
+    assert iou_xyxy(sharp_box, blurry_box) == pytest.approx(0.60)
+    assert face_sharpness(img, sharp_box) >= cfg.min_sharpness
+    assert face_sharpness(img, blurry_box) < cfg.min_sharpness
+
+    _, inv90 = rotate_image_cw(img, 90)
+    fwd90 = invert_affine(inv90)
+    rot_corners = apply_affine(
+        fwd90,
+        np.array([[blurry_box[0], blurry_box[1]], [blurry_box[2], blurry_box[3]]]),
+    )
+    blurry_box_rot = np.array(
+        [
+            rot_corners[:, 0].min(),
+            rot_corners[:, 1].min(),
+            rot_corners[:, 0].max(),
+            rot_corners[:, 1].max(),
+        ],
+        dtype=np.float64,
+    )
+    sharp_kps = ARCFACE_TEMPLATE * (100.0 / 112.0) + np.array([200.0, 150.0])
+    blurry_kps_rot = ARCFACE_TEMPLATE * (100.0 / 112.0) + np.array([blurry_box_rot[0], blurry_box_rot[1]])
+
+    class _OverlapDetector:
+        def detect(self, image: Image.Image, *, score_threshold: float = 0.5):
+            if image.size == (640, 480):
+                return [(sharp_box.copy(), 0.82, sharp_kps.copy())]
+            return [(blurry_box_rot.copy(), 0.90, blurry_kps_rot.copy())]
+
+    class _StubEmbedder:
+        def embed(self, faces: list[Image.Image]) -> np.ndarray:
+            return np.stack([unit(20 + i) for i in range(len(faces))])
+
+    analyzer = FaceAnalyzer(cfg)
+    analyzer.detector = _OverlapDetector()  # type: ignore[assignment]
+    analyzer.embedder = _StubEmbedder()  # type: ignore[assignment]
+
+    baseline = analyzer.detect_and_embed(img, rotations=())
+    assert len(baseline) == 1
+    assert baseline[0].quality_ok and baseline[0].embedding is not None
+
+    rotated = analyzer.detect_and_embed(img, rotations=(90,))
+    assert len(rotated) == 1
+    assert rotated[0].score == pytest.approx(0.82)
+    assert rotated[0].quality_ok and rotated[0].embedding is not None
+
+
+def test_oblique_non_square_detection_uses_detector_short_side_and_keeps_mapped_protect_box(
+    tmp_path: Path,
+):
+    """32x50 at 45 deg fails min_face_px=40 despite ~42x42 mapped box; passing box keeps mapped box."""
+    arr = np.full((480, 640, 3), 128, dtype=np.uint8)
+    arr[140:340, 220:420] = _textured_patch(200, 200)
+    img = Image.fromarray(arr)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=95)
+    jpeg = buf.getvalue()
+
+    rot45, inv45 = rotate_image_cw(img, 45)
+    cx, cy = rot45.size[0] / 2.0, rot45.size[1] / 2.0
+
+    def _rot_candidate(w_det: float, h_det: float) -> tuple[np.ndarray, np.ndarray]:
+        box = np.array(
+            [cx - w_det / 2.0, cy - h_det / 2.0, cx + w_det / 2.0, cy + h_det / 2.0],
+            dtype=np.float64,
+        )
+        short = min(w_det, h_det)
+        kps = ARCFACE_TEMPLATE * (short / 112.0) + np.array([cx - short / 2.0, cy - short / 2.0])
+        return box, kps
+
+    small_box, small_kps = _rot_candidate(32.0, 50.0)
+    passing_box, passing_kps = _rot_candidate(44.0, 60.0)
+    mapped_small = map_rotated_detection(small_box, small_kps, inv45, img.size)
+    mapped_passing = map_rotated_detection(passing_box, passing_kps, inv45, img.size)
+    assert mapped_small is not None and mapped_passing is not None
+    # Confirm the geometric inflation: mapped 32x50 at 45 deg is ~42x42 (> 40 px).
+    assert min(mapped_small[0][2] - mapped_small[0][0], mapped_small[0][3] - mapped_small[0][1]) > 41.5
+
+    class _ObliqueDetector:
+        def __init__(
+            self,
+            rot_box: np.ndarray,
+            rot_kps: np.ndarray,
+            base_dets: list[tuple[np.ndarray, float, np.ndarray]] | None = None,
+        ) -> None:
+            self.rot_box = rot_box
+            self.rot_kps = rot_kps
+            self.base_dets = list(base_dets or ())
+
+        def detect(self, image: Image.Image, *, score_threshold: float = 0.5):
+            if image.size == img.size:
+                return [(b.copy(), s, k.copy()) for b, s, k in self.base_dets]
+            return [(self.rot_box.copy(), 0.90, self.rot_kps.copy())]
+
+    class _StubEmbedder:
+        def embed(self, faces: list[Image.Image]) -> np.ndarray:
+            return np.stack([unit(30 + i) for i in range(len(faces))])
+
+    cfg = FacesConfig(
+        enabled=True,
+        min_det_score=0.60,
+        min_face_px=40,
+        max_yaw=0.75,
+        min_sharpness=15.0,
+        gallery_dir=str(tmp_path / "gallery"),
+        model_dir=str(tmp_path / "models"),
+    )
+    rec = FaceRecognizer(cfg)
+    rec.analyzer.embedder = _StubEmbedder()  # type: ignore[assignment]
+    rec.ready = True
+
+    # 32x50 at 45 deg must be rejected as small with no embedding.
+    rec.analyzer.detector = _ObliqueDetector(small_box, small_kps)  # type: ignore[assignment]
+    small_dets = rec.analyzer.detect_and_embed(img, rotations=(45,))
+    assert len(small_dets) == 1
+    assert small_dets[0].face_px == pytest.approx(32.0, abs=1e-6)
+    assert not small_dets[0].quality_ok
+    assert small_dets[0].reject_reason == "small"
+    assert small_dets[0].embedding is None
+    assert rec.detect_faces_in_frame(jpeg, rotations=(45,)) == []
+
+    # And that 32x50 @ 45 deg candidate (0.90) must not suppress an overlapping valid 0-deg face (0.82).
+    valid_base_box = np.array([298.0, 218.0, 342.0, 262.0], dtype=np.float64)
+    valid_base_kps = ARCFACE_TEMPLATE * (44.0 / 112.0) + np.array([298.0, 218.0])
+    rec.analyzer.detector = _ObliqueDetector(  # type: ignore[assignment]
+        small_box, small_kps, base_dets=[(valid_base_box, 0.82, valid_base_kps)]
+    )
+    overlap_dets = rec.analyzer.detect_and_embed(img, rotations=(45,))
+    assert len(overlap_dets) == 1
+    assert overlap_dets[0].score == pytest.approx(0.82)
+    assert overlap_dets[0].quality_ok and overlap_dets[0].embedding is not None
+
+    # 44x60 at 45 deg passes min_face_px=40 and reports the mapped box to Protect.
+    rec.analyzer.detector = _ObliqueDetector(passing_box, passing_kps)  # type: ignore[assignment]
+    faces = rec.detect_faces_in_frame(jpeg, rotations=(45,))
+    assert len(faces) == 1
+    face = faces[0]
+    assert face.detection.face_px == pytest.approx(44.0, abs=1e-6)
+    assert face.detection.quality_ok and face.embedding is not None
+    expected_box = tuple(float(v) for v in mapped_passing[0])
+    assert face.bbox == pytest.approx(expected_box, abs=1e-6)
+    ex1, ey1, ex2, ey2 = expected_box
+    w, h = img.size
+    exp_x = round(ex1 / w * 1000)
+    exp_y = round(ey1 / h * 1000)
+    exp_w = round((ex2 - ex1) / w * 1000)
+    exp_h = round((ey2 - ey1) / h * 1000)
+    assert face.box_1000() == (exp_x, exp_y, exp_w, exp_h)
+
+
+def test_oblique_sharpness_ignores_outside_texture_and_reuses_value(tmp_path: Path, monkeypatch):
+    """Oblique sharpness stays inside the rotated face region and is reused for ranking and embedding."""
+    def _paint_outside_checkerboard(
+        src_img: Image.Image, box: Sequence[float], inv: np.ndarray
+    ) -> Image.Image:
+        fwd = invert_affine(inv)
+        arr = np.asarray(src_img).copy()
+        ih, iw = arr.shape[:2]
+        yy, xx = np.indices((ih, iw), dtype=np.float64)
+        u = fwd[0, 0] * (xx + 0.5) + fwd[0, 1] * (yy + 0.5) + fwd[0, 2]
+        v = fwd[1, 0] * (xx + 0.5) + fwd[1, 1] * (yy + 0.5) + fwd[1, 2]
+        inside = (u >= box[0]) & (u <= box[2]) & (v >= box[1]) & (v <= box[3])
+        arr[~inside] = _textured_patch(iw, ih)[~inside]
+        return Image.fromarray(arr)
+
+    blurred_src, _, _ = _synthetic_face_scene(96, blur_sigma=4.0)
+    w, h = blurred_src.size
+    rot45, inv45 = rotate_image_cw(blurred_src, 45)
+    rcx, rcy = rot45.size[0] / 2.0, rot45.size[1] / 2.0
+    rot_box = np.array([rcx - 36.0, rcy - 42.0, rcx + 36.0, rcy + 42.0], dtype=np.float64)
+    rot_kps = ARCFACE_TEMPLATE * (72.0 / 112.0) + np.array([rcx - 36.0, rcy - 36.0])
+
+    def _jpeg_bytes(im: Image.Image) -> bytes:
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=90)
+        return buf.getvalue()
+
+    plain_jpeg = _jpeg_bytes(blurred_src)
+    textured_jpeg = _jpeg_bytes(_paint_outside_checkerboard(blurred_src, rot_box, inv45))
+    plain_img = Image.open(io.BytesIO(plain_jpeg))
+    plain_img.load()
+    textured_img = Image.open(io.BytesIO(textured_jpeg))
+    textured_img.load()
+
+    mapped = map_rotated_detection(rot_box, rot_kps, inv45, textured_img.size)
+    assert mapped is not None
+    mapped_box, _ = mapped
+    # Confirm the regression condition: the axis-aligned Protect box corners pick up outside texture.
+    assert face_sharpness(plain_img, mapped_box) < 2.0
+    assert face_sharpness(textured_img, mapped_box) > 15.0
+    # Measuring inside the rotated region stays immune to the outside checkerboard.
+    rot_sharp_plain = rotated_face_sharpness(plain_img, rot_box, inv45)
+    rot_sharp_textured = rotated_face_sharpness(textured_img, rot_box, inv45)
+    assert rot_sharp_plain < 2.0
+    assert rot_sharp_textured < 2.0
+
+    class _FixedObliqueDetector:
+        def __init__(self, base_dets=()):
+            self.base_dets = list(base_dets)
+
+        def detect(self, image: Image.Image, *, score_threshold: float = 0.5):
+            if image.size == textured_img.size:
+                return [(b.copy(), s, k.copy()) for b, s, k in self.base_dets]
+            return [(rot_box.copy(), 0.90, rot_kps.copy())]
+
+    class _CountingEmbedder:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def embed(self, faces: list[Image.Image]) -> np.ndarray:
+            self.calls += len(faces)
+            return np.stack([unit(40 + i) for i in range(len(faces))])
+
+    cfg = FacesConfig(
+        enabled=True,
+        min_det_score=0.60,
+        min_face_px=40,
+        max_yaw=0.75,
+        min_sharpness=15.0,
+        gallery_dir=str(tmp_path / "gallery"),
+        model_dir=str(tmp_path / "models"),
+    )
+    rec = FaceRecognizer(cfg)
+    embedder = _CountingEmbedder()
+    rec.analyzer.detector = _FixedObliqueDetector()  # type: ignore[assignment]
+    rec.analyzer.embedder = embedder  # type: ignore[assignment]
+    rec.ready = True
+
+    # 1. Blurry 72x84 face at 45 deg with textured outside background stays rejected without embedding.
+    dets = rec.analyzer.detect(textured_img, rotations=(45,))
+    assert len(dets) == 1
+    assert dets[0].detector_sharpness == pytest.approx(rot_sharp_textured, abs=1e-6)
+    expected_box = tuple(float(x) for x in mapped_box)
+    assert dets[0].bbox == pytest.approx(expected_box, abs=1e-6)
+
+    # Confirm embed_detections reuses detector_sharpness without re-measuring over det.bbox.
+    def _fail_axis_sharpness(*_args, **_kwargs):
+        raise AssertionError("embed_detections should reuse rotated sharpness")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(face_mod, "face_sharpness", _fail_axis_sharpness)
+        rec.analyzer.embed_detections(textured_img, dets, quality_only=True)
+    assert dets[0].sharpness == pytest.approx(rot_sharp_textured, abs=1e-6)
+    assert not dets[0].quality_ok
+    assert dets[0].reject_reason == "blurry"
+    assert dets[0].embedding is None
+    assert embedder.calls == 0
+    assert rec.detect_faces_in_frame(textured_jpeg, rotations=(45,)) == []
+
+    # Even a completely flat rotated face (detector_sharpness == 0.0) must not fall back to axis-aligned bbox.
+    flat_img = _paint_outside_checkerboard(Image.new("RGB", (w, h), (128, 128, 128)), rot_box, inv45)
+    flat_dets = rec.analyzer.detect(flat_img, rotations=(45,))
+    assert len(flat_dets) == 1 and flat_dets[0].detector_sharpness == 0.0
+    with monkeypatch.context() as mp:
+        mp.setattr(face_mod, "face_sharpness", _fail_axis_sharpness)
+        rec.analyzer.embed_detections(flat_img, flat_dets, quality_only=True)
+    assert flat_dets[0].sharpness == 0.0 and flat_dets[0].reject_reason == "blurry" and embedder.calls == 0
+
+    # 2. Overlap ranking: the blurry 0.90 45-deg candidate must not suppress a sharp 0.82 0-deg face.
+    sharp_box = np.array([96.0, 88.0, 176.0, 168.0], dtype=np.float64)
+    sharp_kps = ARCFACE_TEMPLATE * (80.0 / 112.0) + np.array([96.0, 88.0])
+    assert iou_xyxy(sharp_box, mapped_box) >= 0.4
+    assert face_sharpness(textured_img, sharp_box) >= cfg.min_sharpness
+    rec.analyzer.detector = _FixedObliqueDetector(  # type: ignore[assignment]
+        base_dets=[(sharp_box, 0.82, sharp_kps)]
+    )
+    ranked = rec.analyzer.detect_and_embed(textured_img, rotations=(45,))
+    assert len(ranked) == 1
+    assert ranked[0].score == pytest.approx(0.82)
+    assert ranked[0].quality_ok and ranked[0].embedding is not None
+
+    # 3. Edge-clipped blurry oblique face must not gain sharpness from rotated canvas black borders,
+    #    and downscaled large blurry portraits stay immune to outside texture as well.
+    edge_img, edge_bbox, _ = _synthetic_face_scene(72, blur_sigma=3.5, ox=-12, oy=80)
+    _, inv_edge = rotate_image_cw(edge_img, 45)
+    ecx = (edge_bbox[0] + edge_bbox[2]) / 2.0
+    ecy = (edge_bbox[1] + edge_bbox[3]) / 2.0
+    c_rot = apply_affine(invert_affine(inv_edge), np.array([[ecx, ecy]]))[0]
+    edge_rot_box = (c_rot[0] - 36.0, c_rot[1] - 42.0, c_rot[0] + 36.0, c_rot[1] + 42.0)
+    assert rotated_face_sharpness(edge_img, edge_rot_box, inv_edge) < cfg.min_sharpness
+
+    big_src, _, _ = _synthetic_face_scene(360, blur_sigma=12.0)
+    rot_big, inv_big = rotate_image_cw(big_src, 45)
+    bcx, bcy = rot_big.size[0] / 2.0, rot_big.size[1] / 2.0
+    big_box = (bcx - 150.0, bcy - 180.0, bcx + 150.0, bcy + 180.0)
+    assert rotated_face_sharpness(_paint_outside_checkerboard(big_src, big_box, inv_big), big_box, inv_big) < cfg.min_sharpness
+
+    # 4. Crisp 72x84 face at 45 deg passes quality gating and keeps the mapped box for Protect.
+    crisp_src, _, _ = _synthetic_face_scene(96, blur_sigma=0.4)
+    crisp_jpeg = _jpeg_bytes(crisp_src)
+    rec.analyzer.detector = _FixedObliqueDetector()  # type: ignore[assignment]
+    faces = rec.detect_faces_in_frame(crisp_jpeg, rotations=(45,))
+    assert len(faces) == 1
+    assert faces[0].detection.quality_ok and faces[0].embedding is not None
+    assert faces[0].bbox == pytest.approx(expected_box, abs=1e-6)
+    ex1, ey1, ex2, ey2 = expected_box
+    assert faces[0].box_1000() == (
+        round(ex1 / w * 1000),
+        round(ey1 / h * 1000),
+        round((ex2 - ex1) / w * 1000),
+        round((ey2 - ey1) / h * 1000),
+    )
+
+
+@pytest.mark.parametrize("tilt_ccw,scan_cw", [(90, 90), (60, 60)])
+def test_end_to_end_rotated_synthetic_face_recovers_coords_and_upright_alignment(
+    tmp_path: Path, tilt_ccw: int, scan_cw: int
+):
+    """End-to-end synthetic rotated face: missed at 0 deg, found via scan rotation, aligned upright."""
+    upright_scene, upright_box, upright_kps = _synthetic_face_scene(112, blur_sigma=0.3)
+    expected_aligned = np.asarray(
+        align_face(upright_scene, upright_kps).convert("L"), dtype=np.float32
+    )
+
+    # Rotate the synthetic scene counter-clockwise to simulate a ceiling-corner tilted camera.
+    tilted_scene, inv_tilt = rotate_image_cw(upright_scene, -tilt_ccw)
+    # Forward map (upright -> tilted) gives the exact ground-truth landmarks on tilted_scene.
+    fwd_tilt = invert_affine(inv_tilt)
+    true_tilted_kps = apply_affine(fwd_tilt, upright_kps)
+    # Also compute ground-truth box center in tilted_scene.
+    true_tilted_center = apply_affine(
+        fwd_tilt,
+        np.array([[(upright_box[0] + upright_box[2]) / 2.0, (upright_box[1] + upright_box[3]) / 2.0]]),
+    )[0]
+
+    # Pre-compute where the face sits after the scanner rotates tilted_scene back by +scan_cw.
+    leveled_scene, inv_scan = rotate_image_cw(tilted_scene, scan_cw)
+    fwd_scan = invert_affine(inv_scan)
+    leveled_kps = apply_affine(fwd_scan, true_tilted_kps)
+    leveled_center = apply_affine(fwd_scan, true_tilted_center[None])[0]
+    bw = upright_box[2] - upright_box[0]
+    bh = upright_box[3] - upright_box[1]
+    leveled_box = np.array(
+        [leveled_center[0] - bw / 2.0, leveled_center[1] - bh / 2.0, leveled_center[0] + bw / 2.0, leveled_center[1] + bh / 2.0],
+        dtype=np.float64,
+    )
+
+    class _UprightOnlyDetector:
+        """Detects the face only when the input image matches the leveled orientation."""
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def detect(self, image: Image.Image, *, score_threshold: float = 0.5):
+            self.calls += 1
+            if image.size != leveled_scene.size:
+                return []
+            diff = np.abs(
+                np.asarray(image, dtype=np.float32) - np.asarray(leveled_scene, dtype=np.float32)
+            ).mean()
+            if diff > 1.0:
+                return []
+            return [(leveled_box.copy(), 0.91, leveled_kps.copy())]
+
+    class _RecordingEmbedder:
+        def __init__(self) -> None:
+            self.crops: list[Image.Image] = []
+
+        def embed(self, faces: list[Image.Image]) -> np.ndarray:
+            self.crops.extend(faces)
+            return np.stack([unit(10 + i) for i in range(len(faces))])
+
+    buf = io.BytesIO()
+    tilted_scene.save(buf, format="JPEG", quality=95)
+    tilted_jpeg = buf.getvalue()
+
+    cfg = FacesConfig(
+        enabled=True,
+        min_det_score=0.6,
+        min_face_px=32,
+        min_sharpness=10.0,
+        gallery_dir=str(tmp_path / "gallery"),
+        model_dir=str(tmp_path / "models"),
+    )
+    rec = FaceRecognizer(cfg)
+    det_stub = _UprightOnlyDetector()
+    emb_stub = _RecordingEmbedder()
+    rec.analyzer.detector = det_stub  # type: ignore[assignment]
+    rec.analyzer.embedder = emb_stub  # type: ignore[assignment]
+    rec.ready = True
+
+    # Default (no rotations): upright-only detector misses the tilted face.
+    assert rec.detect_faces_in_frame(tilted_jpeg) == []
+    assert det_stub.calls == 1
+
+    # With scan_cw rotation: face is recovered in original tilted_scene coordinates and aligned upright.
+    faces = rec.detect_faces_in_frame(tilted_jpeg, rotations=(scan_cw,))
+    assert len(faces) == 1
+    face = faces[0]
+    assert face.detection.image_size == tilted_scene.size
+    assert np.allclose(face.detection.landmarks, true_tilted_kps, atol=1e-5)
+    cx, cy = face.detection.center
+    assert math.hypot(cx - true_tilted_center[0], cy - true_tilted_center[1]) < 1e-5
+    assert face.detection.quality_ok and face.embedding is not None
+
+    # Verify align_face() produced an upright 112x112 face matching the un-rotated ground truth.
+    actual_aligned = np.asarray(emb_stub.crops[-1].convert("L"), dtype=np.float32)
+    corr = float(np.corrcoef(actual_aligned.ravel(), expected_aligned.ravel())[0, 1])
+    assert corr > 0.96
+
+
+async def test_worker_passes_face_scan_rotations_only_for_configured_camera(worker_env):
+    worker, _rec, _vision, _embedder, _notifier, _store = worker_env
+    worker.config.cameras["cam_tilted"] = CameraContextConfig(
+        name="Tilted Corner", face_scan_rotations=[60, 90]
+    )
+    calls: list[tuple[int, tuple[int, ...]]] = []
+
+    class _SpyFaces:
+        ready = True
+        last_error = None
+
+        async def analyze_frames(self, frames, *, rotations=()):
+            calls.append((len(frames), tuple(rotations)))
+            return FaceEventResult(frames_scanned=len(frames))
+
+    worker.faces = _SpyFaces()  # type: ignore[assignment]
+    frame = b"\xff\xd8\xff"
+    body_default = {"event": "e1", "camera": "cam_normal", "personMeta": [{}]}
+    body_tilted = {"event": "e2", "camera": "cam_tilted", "personMeta": [{}]}
+
+    await worker._scan_faces(body_default, {1000: frame}, clip_start=0, clip_end=2000, priority_ts=[1000])
+    await worker._scan_faces(body_tilted, {1000: frame}, clip_start=0, clip_end=2000, priority_ts=[1000])
+    await worker._scan_faces_images([frame], camera_id="cam_normal")
+    await worker._scan_faces_images([frame], camera_id="cam_tilted")
+
+    assert calls == [(1, ()), (1, (60, 90)), (1, ()), (1, (60, 90))]

@@ -1,0 +1,4 @@
+{
+  "title": "Install",
+  "pages": ["index", "home-assistant", "docker", "proxmox-linux", "unraid", "macos", "manual-python"]
+}

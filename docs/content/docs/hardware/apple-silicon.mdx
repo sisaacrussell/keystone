@@ -1,0 +1,135 @@
+---
+title: Apple Silicon (CoreML & VideoToolbox)
+description: Use CoreML for Keystone's face models, VideoToolbox for AI Port decode, and size a Mac mini to run local caption models with Ollama or MLX-VLM.
+---
+
+Run Keystone and FFmpeg natively on macOS (see [macOS install](/docs/install/macos/)). The macOS arm64 `onnxruntime` wheel includes the CoreML execution provider. With a VideoToolbox-enabled FFmpeg build, you can also enable Media Engine decode for the AI Port analyzer.
+
+## Configuration [#configuration]
+
+```yaml title="config.yaml"
+acceleration:
+  provider: auto
+  coreml_compute_units: CPUAndNeuralEngine
+  coreml_model_format: MLProgram
+  ffmpeg_hwaccel: auto
+```
+
+The related environment variables are `KEYSTONE_ACCEL_PROVIDER`, `KEYSTONE_ACCEL_COREML_COMPUTE_UNITS`, `KEYSTONE_ACCEL_COREML_MODEL_FORMAT` and `KEYSTONE_ACCEL_COREML_CACHE_DIR`. See [`acceleration`](/docs/reference/configuration/models-and-hardware/#acceleration) for every key.
+
+## CoreML models [#coreml]
+
+With these settings, `auto` selects CoreML for SCRFD at 640 px and ArcFace `w600k_r50`.
+
+In local Apple Silicon tests with an already compiled cache:
+
+| Model | CPU | CoreML |
+| --- | --- | --- |
+| SCRFD 2.5G | about 36 ms per image | 11 ms per image |
+| ArcFace R50 | 28 ms per image | 16 ms per image, with about 180 MiB more resident memory |
+
+CoreML can schedule those models on CPU and the Neural Engine, leaving the GPU available for captions.
+
+### Compute units [#compute-units]
+
+Set `coreml_compute_units: ALL` to also allow CoreML on the tested AI Port YOLOX variants, plate detectors and GFPGAN v1.4. These models benefited most when CoreML could use the GPU, so evaluate `ALL` alongside your VLM workload.
+
+CLIP text, plate OCR, Whisper, D-FINE and audio models use CPU on macOS.
+
+### Provider choice and fallback [#provider]
+
+- `provider: coreml` explicitly requests CoreML for eligible models.
+- `provider: cpu` opts out of ONNX acceleration.
+- Keystone retries a CoreML initialization or inference failure on CPU, including non-finite inference results.
+- The `MLProgram` format is the benchmarked default.
+- CoreML keeps compiled `.mlmodelc` artifacts in `<state_dir>/coreml_cache` across restarts.
+
+### Keep a model on the CPU [#cpu-models]
+
+To run an individual model on CPU, add its label from the `inference` section of `/api/status` to `acceleration.cpu_models`. The environment equivalent is the comma-separated `KEYSTONE_ACCEL_CPU_MODELS`.
+
+```yaml title="config.yaml"
+acceleration:
+  cpu_models: ["face:w600k_r50"]
+```
+
+## AI Port video decode [#videotoolbox]
+
+AI Port decode defaults to `ffmpeg_hwaccel: auto`:
+
+- On Linux, it checks that the configured FFmpeg can initialize VA-API on the render device and run `scale_vaapi` video processing. If the default `/dev/dri/renderD128` is missing, it checks other accessible render nodes. If VA-API is unavailable, Keystone uses software decode. This can happen on Intel Gen 9 and Gen 9.5 GPUs such as the UHD 630 when the free `intel-media-va-driver` lacks video processing support.
+- On macOS, `auto` checks for VideoToolbox in the configured FFmpeg.
+
+<Callout title="New macOS setups start with software decode">
+
+`keystone macos setup` writes `ffmpeg_hwaccel: none` for new setups. Change it to `auto` to opt in. See [`keystone macos`](/docs/reference/cli/#macos).
+
+</Callout>
+
+VideoToolbox samples frames on hardware surfaces, then downloads the selected frames in NV12 or P010 before scaling and JPEG encoding. A camera with a decoder failure falls back to software decode. Set `ffmpeg_hwaccel: none` to use software decode everywhere.
+
+### Check what is in use [#status]
+
+- The dashboard shows each camera's decode backend.
+- Its **Acceleration** popover shows detected devices, decode readiness, loaded inference providers, and CPU fallbacks.
+- Run [`keystone doctor`](/docs/reference/cli/#doctor) for local device permissions and driver diagnostics.
+
+## Benchmark and Core AI [#benchmark]
+
+Use the [Apple Silicon inference benchmark](/docs/hardware/macos-inference-benchmark/) to compare CLIP, detection and caption latency, CPU use and memory on your Mac.
+
+On Apple Silicon with macOS 27 or newer, the optional [Core AI CLIP image encoder](/docs/hardware/coreai-clip/) can speed up Find Anything indexing, including historical backfill. It uses the same CLIP ViT-L/14 embedding space and keeps the ONNX encoder available for CPU fallback.
+
+## Mac mini sizing for local captions [#mac-mini-sizing]
+
+Unified memory is shared by macOS, the VLM and the ONNX models. Use these as starting points for a Mac running both Keystone and its vision server.
+
+| Unified memory | Caption model | Keystone settings |
+| --- | --- | --- |
+| 16 GB | Start with `qwen3.5:4b-q4_K_M` on Ollama's Metal backend or a 4B 4-bit MLX model. | Start with `vision.num_ctx: 4096` and keep CLIP text loading lazy. Use `embeddings.quantization: int8` if memory pressure warrants it, then check Find Anything on your own queries. |
+| 24–32 GB or more | Start with `qwen3.5:9b` or its 4-bit MLX equivalent. Larger models need headroom for context, frames and concurrent jobs. | Keep CLIP at `fp32`. Budget additional memory for face recognition, plates and Whisper when enabling them together. |
+
+See [Hardware & sizing](/docs/hardware/sizing/#memory-and-speed) for the memory each Keystone feature adds.
+
+## Ollama [#ollama]
+
+For [Ollama](https://ollama.com/library/qwen3.5) (on a Homebrew install, [local vision](/docs/install/macos/#local-vision) covers installing it with `brew` and starting it with the LaunchDaemons):
+
+1. Start `ollama serve`.
+2. Pull the desired tag.
+3. Set `vision.provider: ollama`, `vision.base_url: http://127.0.0.1:11434`, and `vision.model` to that tag.
+
+```yaml title="config.yaml"
+vision:
+  provider: ollama
+  base_url: http://127.0.0.1:11434
+  model: qwen3.5:4b-q4_K_M
+  keep_alive: 10m
+```
+
+Both the MLX-backed `qwen3.5:4b` and Metal-backed `qwen3.5:4b-q4_K_M` returned structured captions with Keystone. `vision.keep_alive: 10m` keeps a model resident between events. Use a shorter interval if you need to reclaim shared memory.
+
+## MLX-VLM [#mlx-vlm]
+
+For [MLX-VLM](https://github.com/Blaizzy/mlx-vlm), install `mlx-vlm` in a separate Python environment and run:
+
+```sh
+mlx_vlm.server --host 127.0.0.1 --port 8000 --model mlx-community/Qwen3.5-4B-MLX-4bit
+```
+
+Then point Keystone at it:
+
+```yaml title="config.yaml"
+vision:
+  provider: openai-compatible
+  base_url: http://127.0.0.1:8000/v1
+  model: mlx-community/Qwen3.5-4B-MLX-4bit
+  extra_body:
+    enable_thinking: false
+```
+
+Keystone sends JPEG images inline and requests a JSON object by default. This setup returned parsed captions for both one- and two-frame requests on MLX-VLM 0.8.2.
+
+## More vision settings [#more-vision-settings]
+
+Image order, structured output, API keys and reasoning budgets apply to every OpenAI-compatible server, not only those on a Mac. See [Event descriptions](/docs/features/event-descriptions/), in particular [API keys](/docs/features/event-descriptions/#api-keys) and [reasoning models](/docs/features/event-descriptions/#reasoning-models).

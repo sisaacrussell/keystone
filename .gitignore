@@ -22,3 +22,12 @@ AGENTS.local.md
 
 # Dashboard (web/) — the built bundle in src/keystone/ui/ IS committed
 web/node_modules/
+
+# Docs site (docs/): build output and local Wrangler state
+docs/node_modules/
+docs/.next/
+docs/out/
+docs/.wrangler/
+docs/.dev.vars
+docs/next-env.d.ts
+docs/tsconfig.tsbuildinfo

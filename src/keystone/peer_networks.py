@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+from collections.abc import Mapping
 from ipaddress import IPv4Network, IPv6Address, IPv6Network, ip_network
 
 
@@ -47,12 +48,57 @@ def normalize_trusted_peers(value: str | list[str]) -> list[str]:
     return peers
 
 
+def resolve_trusted_peers(
+    env: Mapping[str, str],
+    config_path: str | os.PathLike[str] | None = None,
+) -> list[str]:
+    """Resolve trusted peer CIDRs with load_config's env-over-YAML precedence."""
+    var = "KEYSTONE_CONTROLLER_TRUSTED_PEERS"
+    raw_env = env.get(var)
+    if raw_env:
+        try:
+            return normalize_trusted_peers(raw_env)
+        except ValueError as exc:
+            raise ValueError(f"{var}: {exc}") from exc
+    if not config_path:
+        return []
+    path = os.path.expanduser(os.fspath(config_path))
+    if not os.path.isfile(path):
+        return []
+    import yaml
+
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = yaml.safe_load(handle) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"Could not read {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"Config file must be a YAML mapping: {path}")
+    controller = raw.get("controller")
+    if controller is None:
+        return []
+    if not isinstance(controller, dict):
+        raise ValueError("controller section must be a mapping")
+    raw_peers = controller.get("trusted_peers")
+    if raw_peers is None:
+        return []
+    try:
+        return normalize_trusted_peers(raw_peers)
+    except ValueError as exc:
+        raise ValueError(f"controller.trusted_peers: {exc}") from exc
+
+
 if __name__ == "__main__":
     # Validate the entire list before returning rules to either Docker entrypoint.
-    var = "KEYSTONE_CONTROLLER_TRUSTED_PEERS"
+    # Stay stdlib-only without --config so keystone-postgres (python3-minimal) needs no extras.
+    config_path: str | None = None
+    if len(sys.argv) == 3 and sys.argv[1] == "--config":
+        config_path = sys.argv[2]
+    elif len(sys.argv) != 1:
+        sys.exit("Usage: python3 -m keystone.peer_networks [--config PATH]")
     try:
-        peers = normalize_trusted_peers(os.environ.get(var, ""))
+        peers = resolve_trusted_peers(os.environ, config_path)
     except ValueError as exc:
-        sys.exit(f"ERROR: {var}: {exc}")
+        sys.exit(f"ERROR: {exc}")
     for peer in peers:
         print(f"hostssl unifi-protect   unifi-protect   {peer}   scram-sha-256")

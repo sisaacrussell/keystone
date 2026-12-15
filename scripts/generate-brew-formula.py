@@ -22,6 +22,7 @@ from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "https://github.com/seeARMS/keystone"
+HOMEPAGE = "https://keystone.armstr.ng"
 PYPI = "https://pypi.org/simple"
 MACOS = "15_0"
 
@@ -97,7 +98,7 @@ class Keystone < Formula
   include Language::Python::Virtualenv
 
   desc "Local AI Key and virtual AI Port for UniFi Protect"
-  homepage "{REPO}"
+  homepage "{HOMEPAGE}"
   url "{url}"
   sha256 "{digest}"
   license "Apache-2.0"

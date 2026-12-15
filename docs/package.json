@@ -1,0 +1,57 @@
+{
+  "name": "keystone-docs",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Keystone's documentation at keystone.armstr.ng/docs: a Fumadocs static export served by a Cloudflare Worker.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build && node scripts/postbuild.mjs",
+    "typecheck": "next typegen && tsc --noEmit && tsc --noEmit -p worker",
+    "check-links": "node scripts/check-links.mjs",
+    "check": "npm run typecheck && npm run build && npm run check-links",
+    "preview": "npm run build && wrangler dev",
+    "deploy": "npm run build && wrangler deploy"
+  },
+  "dependencies": {
+    "@ai-sdk/provider": "^4.0.40",
+    "@ai-sdk/react": "^4.0.197",
+    "@base-ui/react": "^1.9.0",
+    "@fuma-translate/react": "^1.0.2",
+    "@pierre/highlights": "^0.6.0",
+    "agents": "^0.35.1",
+    "ai": "^7.1.2",
+    "class-variance-authority": "^0.7.1",
+    "cn": "^0.5.2",
+    "fumadocs-core": "16.20.1",
+    "fumadocs-mdx": "16.0.1",
+    "fumadocs-ui": "npm:@fumadocs/base-ui@16.20.1",
+    "geist": "^1.5.1",
+    "lucide-react": "^1.87.0",
+    "next": "16.5.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "remark-gfm": "^4.0.1",
+    "remark-parse": "^11.0.0",
+    "remark-rehype": "^11.1.2",
+    "remend": "^1.5.1",
+    "unified": "^11.0.5"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261207.1",
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/hast": "^3.0.5",
+    "@types/mdx": "^2.0.14",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@typescript/native": "npm:typescript@^7.0.2",
+    "postcss": "^8.5.34",
+    "tailwindcss": "^4.3.5",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "wrangler": "^4.172.0"
+  }
+}

@@ -262,7 +262,7 @@ def _install(args: argparse.Namespace, prefix: Path) -> None:
     if not cfg.device.enabled:
         raise RuntimeError(
             "keystone macos install-daemons manages the primary AI Key and PostgreSQL services; "
-            "for a standalone AI Port on macOS, use a dedicated launchd plist or the README's pf redirect."
+            "for a standalone AI Port on macOS, use a dedicated launchd plist or the pf redirect at https://keystone.armstr.ng/docs/install/macos/#pf."
         )
     cluster = next(
         (Cluster(prefix, formula) for formula in POSTGRES_FORMULAS

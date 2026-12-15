@@ -1,0 +1,170 @@
+---
+title: Face recognition & Enhance Face
+description: Recognize people in Protect's Faces on G4, G5 and AI Port cameras, use household names in descriptions, and sharpen face crops with Enhance Face.
+icon: ScanFace
+---
+
+Keystone recognizes people on G4, G5 and paired third-party cameras directly in Protect's **Faces**. Optionally, it uses household names in captions (*"Alex walks up to the front door"*), and it can sharpen blurry face crops with **Enhance Face**. Unknown people stay unnamed.
+
+G6 cameras recognize faces themselves; see the [G6 merge tip](#g6-cameras).
+
+## Turn it on [#turn-on]
+
+Both features are **off by default**. Turn on whichever you want in `config.yaml`:
+
+```yaml title="config.yaml"
+faces:
+  enabled: true           # feeds Protect's Faces (no photo folder required)
+
+enhance:
+  enabled: true           # answers Protect's "Enhance" button on face crops
+  backend: gfpgan         # or "pillow" for a zero-download, low-RAM fallback
+```
+
+In the Home Assistant app, use the **Face Recognition** and **Enhance Face** [feature switches](/docs/install/home-assistant/#feature-switches) (on by default) instead.
+
+Restart Keystone, then:
+
+- on G4/G5 cameras, enable **Legacy Camera Enhancement → Face Recognition**,
+- on cameras paired to the [AI Port](/docs/features/third-party-cameras/), enable **Face** smart detection.
+
+You can name people directly inside Protect's **Faces** tab without creating a photo folder. If you also want household names used inside written event descriptions, add a [local face gallery](#face-gallery).
+
+<Callout type="warn" title="Model license notice">
+
+The default models use pretrained InsightFace weights, downloaded at runtime and verified by SHA-256. **InsightFace licenses these weights for non-commercial research only.** For other uses, including routine household monitoring, obtain appropriate rights before using those weights. See [InsightFace's licensing terms](https://github.com/deepinsight/insightface#license). Keystone does not bundle or redistribute them. The [OpenCV Zoo models](#opencv-zoo) are an alternative under MIT and Apache-2.0.
+
+</Callout>
+
+<Callout type="warn" title="Biometric & privacy notice">
+
+When `faces.enabled: true`, Keystone computes a temporary face embedding for every clear face detected in person events (not only people in your gallery). You are responsible for complying with applicable local biometric and privacy laws, such as Illinois BIPA or GDPR, especially where cameras cover public or shared spaces.
+
+</Callout>
+
+## Check the dashboard [#dashboard-status]
+
+On the Keystone dashboard, **Ready** means the local models loaded. When the AI Key is enabled, the **Face Recognition** card also shows its latest setting from Protect and when it was received.
+
+If Protect shows AI Key Face Recognition enabled but the card still reports **Off**:
+
+1. Turn Face Recognition off in Protect and apply the change.
+2. Turn it on and apply again.
+3. Check that the AI Key setting updates to **On**, and test a fresh person detection.
+
+This refreshes the AI Key setting without re-adoption. For AI Port cameras, use the **Face** smart detection setting on the paired cameras.
+
+## How it works [#how-it-works]
+
+- **AI Key (G4/G5 cameras):** For each person event, Keystone sends Protect one face track per distinct face (duplicates in the same event collapse, keeping the sharpest frame), with a face embedding, a square head-and-shoulders crop and a link to Protect's person tracker.
+- **AI Port (paired cameras):** Keystone scans head-and-shoulders regions on the matching snapshot frame (up to `aiport.snapshot_max_width`, 1920 px by default). If that snapshot is unavailable or disabled, it scans the analyzer frame. While a person is visible, Keystone targets one scan per camera every 1.5 s. At 2 fps, that usually means every third analyzed frame. It stops once it holds a sharp frontal face and reports `face` detections linked to the person.
+- **Conservative by default:** Blurry, distant (`min_face_px: 40`) or side-profile faces are skipped. A person is only named when their match clears `min_similarity` (`0.45`) and beats the runner-up by `min_margin` (`0.10`). The vision model is never allowed to guess a name.
+- **Cross-camera carryover:** When a person is clearly recognized on one camera, Keystone can carry their name to nearby cameras within 90 seconds if the appearance or a companion object (car, dog, package) matches with high confidence and no conflicting face is visible.
+- **Webhooks and MQTT:** Payloads include `identities` and `people` ([Webhooks and MQTT](/docs/features/dashboard-and-integrations/#webhooks-and-mqtt)).
+
+### G6 cameras [#g6-cameras]
+
+Keystone's face clusters start separate from G6 cameras' built-in clusters in Protect. Merge the same person's groups once in **Protect → Faces**, and later sightings follow automatically.
+
+### Tilted or ceiling-corner cameras [#tilted-cameras]
+
+Face detectors expect upright faces and often miss people rolled 45°–90° in-plane on ceiling-corner or rotated mounts. Add `face_scan_rotations` under that camera's [`cameras:`](/docs/reference/configuration/core/#cameras) entry with up to 4 clockwise angles in `-180..180` (keyed by Protect camera ID, or by the paired camera MAC on an AI Port without `controller.api_key`):
+
+```yaml title="config.yaml"
+cameras:
+  cam_ceiling_corner:
+    name: Ceiling Corner
+    face_scan_rotations: [90]       # extra clockwise pass(es) in degrees; default [] (off)
+```
+
+Keystone runs one extra full-frame face-detector pass per listed angle (using a lossless transpose for `±90°` and `180°`), maps boxes and 5-point landmarks back into original image coordinates before NMS and alignment, and leaves person detection, Protect coordinates and all other cameras untouched. `keystone faces test` has no camera selector and skips per-camera `face_scan_rotations`.
+
+## OpenCV Zoo models [#opencv-zoo]
+
+To use the OpenCV Zoo models instead of InsightFace:
+
+```yaml title="config.yaml"
+faces:
+  enabled: true
+  detector: yunet
+  det_size: 640
+  recognizer: sface
+```
+
+- YuNet and SFace use the existing ONNX Runtime. Keystone verifies both weights by SHA-256.
+- For offline installs, place `face_detection_yunet_2023mar.onnx` and `face_recognition_sface_2021dec.onnx` in `faces.model_dir` and set `faces.auto_download: false`.
+- Licenses: [YuNet (MIT)](https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet) · [SFace (Apache-2.0)](https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface)
+
+SFace returns a 128-dimensional embedding. Keystone normalizes it and fills the remaining 384 Protect fields with zeros, preserving cosine similarity between SFace embeddings. Use one recognition model for cameras whose faces you want to group together. The local photo gallery rebuilds its cache after a model change. Faces already sent to Protect remain in their original model space.
+
+## Local face gallery (names in captions) [#face-gallery]
+
+To use household names inside event descriptions (*"Alex walks up to the front door"*), put 5–10 clear, varied photos of each person in `<state_dir>/faces/<Person Name>/` (JPEG, PNG or WebP, one clear face per photo). Lock the folder down with `chmod 700`. Keystone syncs the folder automatically when files change. Set `faces.gallery_dir` to use another folder.
+
+```text
+<state_dir>/faces/
+├── Alex/
+│   ├── 01.jpg
+│   └── 02.jpg
+└── Sam/
+    └── 01.jpg
+```
+
+### CLI tools [#face-cli]
+
+```bash
+keystone faces list -c config.yaml                    # people, photo counts, look-alike check
+keystone faces sync -c config.yaml --force            # re-embed the whole gallery
+keystone faces test -c config.yaml frame.jpg clip.mp4 # test matches and scores
+```
+
+Use the `keystone` user when running CLI commands on `keystone-aio`:
+
+```bash
+docker exec -u keystone Keystone keystone faces list -c /data/config.yaml
+```
+
+Plain `docker exec` runs as root and can leave root-owned state files. On restart, the container gives those state files back to `keystone`. See [`keystone faces`](/docs/reference/cli/#faces) for every option.
+
+## Enhance Face [#enhance-face]
+
+With `enhance.enabled: true`, Keystone answers Protect's **Enhance** button on face crops: Protect sends the face crop, and Keystone restores it and posts the JPEG back to Protect.
+
+- **`gfpgan` (default):** Uses GFPGAN v1.4 (Apache-2.0, about 340 MB download, about 1 s per face on 2 CPU threads). It loads on the first Enhance request and automatically unloads from RAM after 5 idle minutes (`idle_unload_seconds: 300`). It falls back to `pillow` if the model can't load.
+- **`pillow`:** A zero-download Lanczos resize and sharpen, for low-RAM hosts (2 GiB).
+
+```yaml title="config.yaml"
+enhance:
+  enabled: true
+  backend: gfpgan                   # gfpgan | pillow
+  # model_dir: /state/models/gfpgan # Defaults to <state_dir>/models/gfpgan
+  auto_download: true               # Pinned Hugging Face commit, SHA-256 verified before loading
+  preload: false                    # false = load on the first Enhance request
+  threads: 2
+  max_output_side: 512              # Keeps Protect's enhanced image rows lean
+  jpeg_quality: 92
+  idle_unload_seconds: 300          # Free the model's RAM after 5 idle minutes (0 = keep resident)
+```
+
+## Face settings [#settings]
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `enabled` | `false` | Turns face recognition on. |
+| `gallery_dir` | `<state_dir>/faces` | Local face gallery. |
+| `model_dir` | `<state_dir>/models/face` | Where the models live. |
+| `auto_download` | `true` | Downloads the models on first use. |
+| `detector` | `scrfd_2.5g` | `scrfd_2.5g`, `scrfd_500m` or `yunet` (640 px). |
+| `recognizer` | `w600k_r50` | `w600k_r50`, `w600k_mbf` or `sface`. |
+| `threads` | `2` | CPU threads. |
+| `min_det_score` | `0.6` | Face detector score. |
+| `min_face_px` | `40` | Minimum short side of a face, in pixels of the scanned image. |
+| `min_similarity` | `0.45` | Conservative: strangers should score well below this. |
+| `min_margin` | `0.10` | Required gap over the second-best person. |
+| `propagate` | `true` | Carry recognized names across cameras (person CLIP and companion-object continuity). |
+| `propagation_seconds` | `90` | Window for cross-camera carryover. |
+| `propagation_min_similarity` | `0.85` | Person CLIP similarity needed to carry a name. |
+| `propagation_companion_min_similarity` | `0.40` | Companion-object (vehicle, animal, package) CLIP floor when unambiguous. |
+| `native_protect` | `true` | Sends faces to Protect's Faces (AI Key and AI Port). Works with an empty gallery. Env: `KEYSTONE_FACES_NATIVE_PROTECT`. |
+
+See [`faces`](/docs/reference/configuration/models-and-hardware/#faces), [`enhance`](/docs/reference/configuration/models-and-hardware/#enhance) and [`cameras`](/docs/reference/configuration/core/#cameras) in the configuration reference.

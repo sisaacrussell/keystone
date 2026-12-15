@@ -1,0 +1,87 @@
+---
+title: AMD GPUs (VA-API & MIGraphX)
+description: Decode AI Port video on an AMD GPU with VA-API, and run Keystone's ONNX models on supported Radeon GPUs with MIGraphX.
+---
+
+Keystone can use an AMD GPU in two ways. VA-API hardware decode of AI Port streams works out of the box with the standard Docker images. MIGraphX inference runs Keystone's ONNX models on a supported Radeon GPU, but needs an ONNX Runtime build that includes it.
+
+## VA-API video decode [#va-api]
+
+The standard `keystone` and `keystone-aio` Docker images include `mesa-va-drivers`.
+
+1. Pass `/dev/dri` through to the container. AMD VA-API hardware decode of AI Port streams then works out of the box with `acceleration.ffmpeg_hwaccel: auto` (the default).
+2. Give the Keystone process read/write access to the render device.
+3. On multi-GPU hosts where the AMD GPU is not `/dev/dri/renderD128`, set `acceleration.ffmpeg_device` (or `KEYSTONE_ACCEL_FFMPEG_DEVICE`) to the AMD render node.
+
+## MIGraphX inference [#migraphx]
+
+The standard images ship CPU-only ONNX Runtime. You need an ONNX Runtime build that bundles `MIGraphXExecutionProvider` directly on import. Keystone does not register standalone `onnxruntime-ep-migraphx` plugin libraries.
+
+With such a build, `acceleration.provider: migraphx` runs these models on an AMD GPU:
+
+- the AI Port detector
+- the CLIP image encoder
+- the face detector and recognizer
+- the plate detector
+- the GFPGAN face enhancer
+
+MIGraphX compiles a separate program for each input shape, so the CLIP text encoder and plate OCR, whose inputs vary in size, stay on the CPU, and CLIP embeds one image at a time.
+
+### Check your ONNX Runtime build [#check-provider]
+
+Check that this command lists `MIGraphXExecutionProvider` without extra registration calls:
+
+```bash
+python -c "import onnxruntime; print(onnxruntime.get_available_providers())"
+```
+
+Give Keystone read/write access to `/dev/kfd` and the AMD `/dev/dri/renderD*` node.
+
+### Supported GPUs [#supported-gpus]
+
+AMD's official prebuilt ROCm/MIGraphX wheels target supported GPUs such as RDNA 3/4 Radeon and Instinct models. Older RDNA 2 GPUs such as `gfx1036` fall outside that support.
+
+<Callout type="warn" title="HSA_OVERRIDE_GFX_VERSION">
+
+You can pass `HSA_OVERRIDE_GFX_VERSION` as an environment variable at your own risk. The override is experimental and unsupported.
+
+</Callout>
+
+On low-compute-unit integrated GPUs such as the Radeon 610M (`gfx1036`), use VA-API for video decode and keep ONNX inference on CPU with `acceleration.provider: cpu`.
+
+See [AMD's ONNX Runtime GPU support matrix](https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/inference/onnxruntime.html) for supported architectures. Use a monolithic MIGraphX build rather than a plugin-only `onnxruntime-ep-migraphx` package.
+
+### Configuration [#configuration]
+
+MIGraphX needs an explicit `provider: migraphx`. With `provider: auto`, Keystone does not select it.
+
+```yaml title="config.yaml"
+acceleration:
+  provider: migraphx
+  migraphx_precision: FP32        # FP32 | FP16
+```
+
+The related environment variables are `KEYSTONE_ACCEL_PROVIDER`, `KEYSTONE_ACCEL_MIGRAPHX_PRECISION` and `KEYSTONE_ACCEL_MIGRAPHX_CACHE_DIR`.
+
+### Benchmarks [#benchmarks]
+
+Tested with ONNX Runtime 1.27 on a Radeon 780M (gfx1103, integrated in a Ryzen 9 PRO 8945HS), per inference:
+
+| Model | CPU (2 threads) | MIGraphX FP32 | MIGraphX FP16 |
+| --- | --- | --- | --- |
+| AI Port detector (YOLOX-M) | 275 ms | 35 ms | 14 ms |
+| CLIP ViT-L/14 image encoder | 851 ms | 117 ms | 33 ms |
+| Face detector (SCRFD 2.5G) | 38 ms | 5 ms | 2 ms |
+| Face recognizer (w600k_r50) | 58 ms | 12 ms | 4 ms |
+
+FP32 matches the CPU output. FP16 is 2–3.5× faster again, and its outputs had a cosine similarity of at least 0.99997 to the CPU's.
+
+### First start and compiled programs [#compile-cache]
+
+MIGraphX compiles each model for the GPU when it first loads it, which can take a few minutes per model. Compiled programs are kept in `<state_dir>/migraphx_cache` (`acceleration.migraphx_cache_dir`), so later starts take seconds.
+
+### Concurrency and fallback [#fallback]
+
+- Overlapping runs on one MIGraphX session return wrong results, so Keystone runs one inference at a time per model.
+- Keystone retries on CPU if MIGraphX initialization or inference fails, including non-finite outputs.
+- `acceleration.cpu_models` keeps individual models on the CPU. Use the model labels from the `inference` section of `/api/status`, for example `["face:w600k_r50"]`.

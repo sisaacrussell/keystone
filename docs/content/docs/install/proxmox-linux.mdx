@@ -1,0 +1,150 @@
+---
+title: Proxmox LXC, Debian and Ubuntu
+searchTitle: Install Keystone on Proxmox, Debian or Ubuntu
+description: Install Keystone natively in a Proxmox VE LXC container or on Debian 13+ and Ubuntu 24.04+, with VLAN, static IP, Intel OpenVINO and NVIDIA CUDA options.
+icon: Server
+---
+
+Keystone's native installer, `install.sh`, sets up Keystone as a systemd service with the PostgreSQL search database Protect needs, in a container, a VM or on bare metal. On a Proxmox VE host, `proxmox-lxc.sh` creates a Debian container and runs the installer in it for you.
+
+## Before you start [#before-you-start]
+
+- The installer runs on Debian 13 or later and Ubuntu 24.04 or later, on x86-64 or ARM64.
+- The machine must be on the same LAN as your UniFi Protect console, so Protect can discover it, with a fixed IP address. If it's on another VLAN, see [Adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vlans).
+- Plan for about 4 GiB of RAM for search and third-party camera detections, or about 8 GiB with every feature on. See [Hardware and sizing](/docs/hardware/sizing/).
+
+## Proxmox LXC [#proxmox-lxc]
+
+**On a Proxmox host**, open the shell on the node (not a container) and run this as root to create an unprivileged Debian 13 LXC with 2 cores, 4 GB RAM, and a 16 GB disk. Choose a tag from `v0.1.3` onward. For earlier tags, create the container first and use the [Debian command](#debian-ubuntu) below.
+
+```bash
+(
+  set -e
+  release=v0.1.14
+  case "$release" in
+    v0.1.[012]) echo "Use the Debian instructions inside an existing container for $release." >&2; exit 1 ;;
+  esac
+  base="https://raw.githubusercontent.com/seeARMS/keystone/${release}/scripts"
+  installer=$(mktemp)
+  trap 'rm -f "$installer"' EXIT
+  curl -fsSL "$base/proxmox-lxc.sh" -o "$installer"
+  KEYSTONE_REF="$release" KEYSTONE_INSTALL_URL="$base/install.sh" bash "$installer"
+)
+```
+
+Keep `KEYSTONE_INSTALL_URL` in this command for tags such as `v0.1.8`, whose wrapper defaults to fetching `install.sh` from `main` even when `KEYSTONE_REF` is set.
+
+The script asks for your UniFi Protect controller's IP, an optional vision server URL for event descriptions (leave it blank to start with Find Anything search only), and which optional features to turn on. Speech-to-Text, license plate recognition and Enhance Face default to yes; face recognition and the AI Port default to no. The container gets 6 GB of RAM instead of 4 GB if you turn on face recognition or the AI Port.
+
+It then installs Keystone in the container with PostgreSQL and `pgvector` and starts the `keystone` service. The first start downloads about 1.6 GB of models.
+
+## VLANs, static IPs and container options [#vlans-static-ips]
+
+The Proxmox script uses bridge `vmbr0` with DHCP by default. Set `KEYSTONE_VLAN`, or `KEYSTONE_IP` and `KEYSTONE_GATEWAY`, before running it for a VLAN or static IP. Give the container a fixed address (DHCP reservation or static IP) so Protect keeps finding it.
+
+Export the variables in the Proxmox shell, then run the install command above in the same shell:
+
+```bash
+export KEYSTONE_VLAN=30 KEYSTONE_IP=192.0.2.50/24 KEYSTONE_GATEWAY=192.0.2.1
+```
+
+| Variable | What it sets |
+| --- | --- |
+| `KEYSTONE_CTID` | The container ID. Defaults to the next free one. |
+| `KEYSTONE_STORAGE` | Storage for the root disk. Defaults to `local-lvm`, else the first active storage. |
+| `KEYSTONE_BRIDGE` | The network bridge. Defaults to `vmbr0`. |
+| `KEYSTONE_VLAN` | A VLAN tag. Defaults to none. |
+| `KEYSTONE_IP`, `KEYSTONE_GATEWAY` | A static IPv4 address in CIDR form, such as `192.0.2.50/24`, and its gateway. Defaults to DHCP. |
+| `KEYSTONE_MEMORY` | Container RAM in MiB. Defaults to `4096`, or `6144` with face recognition or the AI Port on. |
+| `KEYSTONE_CONTROLLER_IP` | Protect's IPv4 address, to skip the question. |
+| `KEYSTONE_ACCEL` | `cpu`, `intel` (`openvino` is an alias) or `auto` to detect an Intel GPU. See [GPU acceleration](#gpu-acceleration). |
+
+Other options, including the vision server and feature switches for unattended installs, are listed at the top of [`scripts/proxmox-lxc.sh`](https://github.com/seeARMS/keystone/blob/main/scripts/proxmox-lxc.sh).
+
+## Debian and Ubuntu [#debian-ubuntu]
+
+**Inside a Debian 13+ or Ubuntu 24.04+ container or VM**, use the following as root for both installs and upgrades. For an upgrade, enter the existing container or VM, set `release` to the target tag, and run the block. The installer keeps your config, database, and state.
+
+```bash
+(
+  set -e
+  release=v0.1.14
+  installer=$(mktemp)
+  trap 'rm -f "$installer"' EXIT
+  curl -fsSL "https://raw.githubusercontent.com/seeARMS/keystone/${release}/scripts/install.sh" -o "$installer"
+  KEYSTONE_REF="$release" bash "$installer"
+)
+```
+
+Enter your Protect controller's IP and an optional vision server URL (leave it blank to start with Find Anything search only). The installer also asks which optional features to turn on. The first start downloads about 1.6 GB of models.
+
+The installer puts Keystone in `/opt/keystone` and its settings in `/etc/keystone/config.yaml`, sets up PostgreSQL with `pgvector` for Find Anything when the AI Key is on, and starts a `keystone` systemd service.
+
+To answer the questions ahead of time, set variables before the command, such as `KEYSTONE_CONTROLLER_IP=192.0.2.10` or `KEYSTONE_FACES_ENABLED=true`. They're listed at the top of [`scripts/install.sh`](https://github.com/seeARMS/keystone/blob/main/scripts/install.sh).
+
+## Adopt it in Protect [#adopt]
+
+Open **UniFi Protect → UniFi Devices** and adopt the **AI Key** at the container's or machine's IP address. Then turn on **Basic Understanding** under **Settings → Intelligence**. [After adoption](/docs/after-adoption/) walks through it.
+
+## Configure and run [#configure]
+
+Config lives at `/etc/keystone/config.yaml`. Apply edits with `systemctl restart keystone`. On Proxmox, run these inside the container; enter it from the host with `pct enter <ctid>`.
+
+| To | Run |
+| --- | --- |
+| Follow the logs | `journalctl -u keystone -f` |
+| Change settings | Edit `/etc/keystone/config.yaml`, then `systemctl restart keystone` |
+| See the status page | Open `http://127.0.0.1:8088` on the machine, or tunnel to it with `ssh -L 8088:127.0.0.1:8088 user@192.0.2.50` |
+| See the status page from another computer | Set `web.bind_host: 0.0.0.0` in the config on a network you trust, restart, and open `http://<container IP>:8088` |
+
+See the [configuration reference](/docs/reference/configuration/) for every key and [Dashboard](/docs/features/dashboard-and-integrations/#dashboard) for the status page.
+
+## Upgrading [#upgrading]
+
+Run the [Debian and Ubuntu](#debian-ubuntu) block again inside the container or VM, with `release` set to the target tag. On Proxmox, enter the container first with `pct enter <ctid>`. The installer keeps your config, database, state and adoption, and keeps your [acceleration backend](#upgrades-keep-your-backend). To install changes from `main` before the next versioned release is tagged, set `release=main`.
+
+## GPU acceleration [#gpu-acceleration]
+
+Without a GPU, everything runs on the CPU. The installers can set up Intel (OpenVINO and VA-API) or NVIDIA (CUDA) acceleration. See [Intel](/docs/hardware/intel/#native-installs) and [NVIDIA](/docs/hardware/nvidia/) for what each one runs.
+
+### Intel (OpenVINO and VA-API) [#intel]
+
+On x86-64 Linux, both installers offer OpenVINO inference and VA-API decoding when they detect an Intel GPU (such as Alder Lake, Raptor Lake, N100, Core Ultra or Arc) during interactive setup.
+
+On Debian 13 (including Proxmox LXC), where APT does not ship `intel-opencl-icd` or `libze-intel-gpu1`, `install.sh` installs Intel's verified `compute-runtime` and graphics compiler `.deb` packages, including the legacy1 drivers for Gen 8/9/11, matching the `-intel` Docker image.
+
+On systems where an older Intel integrated GPU (such as Gen 9 / 9.5 UHD 630 on Skylake through Comet Lake) fails or crashes under OpenVINO, use `KEYSTONE_ACCEL=cpu`.
+
+Set `KEYSTONE_ACCEL=auto` before running either installer to use detection in an unattended install, or `KEYSTONE_ACCEL=intel` (`openvino` is an alias) to request the Intel runtime explicitly. New unattended installs use CPU packages when the variable is unset.
+
+### NVIDIA (CUDA) [#cuda]
+
+For native CUDA installs and upgrades, use the installer from `main`. It selects the newest Keystone release by default. On Linux x86-64 or ARM64, set `KEYSTONE_ACCEL=cuda` to install the same pinned CUDA packages as the Docker images:
+
+```bash
+KEYSTONE_ACCEL=cuda bash -c "$(curl -fsSL https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/install.sh)"
+```
+
+This requires a CUDA 13.0-compatible NVIDIA driver and GPU access for the `keystone` service user. The installer sets the service's library path and selects CUDA in new configurations. When switching an existing installation, set `provider: cuda` under `acceleration` in `/etc/keystone/config.yaml` and restart the service. See the [current native installer](https://github.com/seeARMS/keystone/blob/main/scripts/install.sh).
+
+### Upgrades keep your backend [#upgrades-keep-your-backend]
+
+Upgrades with `KEYSTONE_ACCEL` unset or set to `auto` preserve an installed CUDA or OpenVINO backend, including the existing CUDA package versions. If both are installed, the installer defaults to OpenVINO. Set `KEYSTONE_ACCEL=cpu` to install the CPU wheel.
+
+### Intel GPU in a Proxmox container [#proxmox-gpu-passthrough]
+
+The Proxmox installer maps the Intel render node and its card node, when available, into the unprivileged container. If the host does not support `pct set --dev0`, use a Proxmox VE release with LXC Device Passthrough or configure an unprivileged device mapping manually. The render node needs read/write access for the guest's `render` group, and the card node for `video`.
+
+For an existing install, set `acceleration.ffmpeg_hwaccel: auto` in `/etc/keystone/config.yaml` and point `acceleration.ffmpeg_device` to the mapped render node if it differs from `/dev/dri/renderD128`.
+
+## If Protect says "Connected to another console" [#reset-adoption]
+
+If Protect shows Keystone as **Connected to another console** or **Reassign this device**, reset its adoption identity and adopt it again. This keeps models, the face gallery and activity history.
+
+```bash
+systemctl stop keystone
+/opt/keystone/venv/bin/keystone reset-adoption -c /etc/keystone/config.yaml --state-dir /var/lib/keystone --yes
+systemctl start keystone
+```
+
+See [Resetting adoption](/docs/after-adoption/#resetting-adoption) for options.

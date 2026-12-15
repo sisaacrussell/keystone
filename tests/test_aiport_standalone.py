@@ -24,7 +24,7 @@ from keystone import app as app_mod
 from keystone import doctor, macos_cli
 from keystone.aiport import AiPortService, PairedCameraState
 from keystone.app import KeystoneRuntime
-from keystone.config import CameraContextConfig, Config, load_config
+from keystone.config import CameraContextConfig, Config, OnvifMotionSource, load_config
 from keystone.tls import build_server_ssl_context, ensure_device_certificate
 from keystone.worker import WorkerService
 
@@ -36,6 +36,39 @@ class _DummyDetector:
 
     async def prepare(self) -> None:
         return None
+
+
+def test_config_loads_optional_onvif_motion_sources(tmp_path):
+    path = tmp_path / "config.yaml"
+    assert load_config(use_env=False).aiport.onvif_motion_sources == {}
+    source = {
+        "events_url": "https://192.0.2.10:8443/onvif/events", "source_token": "Input1",
+        "username": "motion-reader", "password_env": "CAMERA_PASSWORD",
+    }
+    path.write_text(yaml.safe_dump({"aiport": {"onvif_motion_sources": {"00:00:5e:00:53:01": source}}}))
+    assert load_config(path, use_env=False).aiport.onvif_motion_sources == {
+        "00005E005301": OnvifMotionSource(**source)
+    }
+
+
+@pytest.mark.parametrize("sources", [
+    [],
+    {"invalid": {"events_url": "https://192.0.2.1/events"}},
+    {"00:00:5e:00:53:01": {"events_url": "http://192.0.2.1/events"},
+     "00005E005301": {"events_url": "http://192.0.2.2/events"}},
+    {"00005E005301": {"events_url": "rtsp://192.0.2.1/video"}},
+    {"00005E005301": {"events_url": "http://192.0.2.1:65536/events"}},
+    {"00005E005301": {"events_url": "http://192.0.2.1:0/events"}},
+    {"00005E005301": {"events_url": "https://viewer:example@192.0.2.1/events"}},
+    {"00005E005301": {"events_url": "https://192.0.2.1/events", "password_env": "CAMERA_PASSWORD"}},
+    {"00005E005301": {"events_url": "https://192.0.2.1/events", "password": "example"}},
+])
+def test_config_rejects_invalid_onvif_motion_sources(tmp_path, sources):
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"aiport": {"onvif_motion_sources": sources}}))
+    with pytest.raises(ValueError) as caught:
+        load_config(path, use_env=False)
+    assert "viewer:example" not in str(caught.value)
 
 
 def test_config_rejects_both_devices_disabled_and_resolves_aiport_network_overrides(
@@ -476,3 +509,19 @@ def test_compose_aiport_template_is_valid_standalone_macvlan_config():
     assert svc["environment"]["KEYSTONE_DEVICE_ENABLED"] == "false"
     assert svc["environment"]["KEYSTONE_AIPORT_ENABLED"] == "true"
     assert compose["networks"]["keystone_lan"]["driver"] == "macvlan"
+
+
+@pytest.mark.parametrize(("yaml_value", "mode"), [("auto", "auto"), ("off", "off"), ('"off"', "off"), ("false", "off")])
+def test_camera_motion_events_modes(tmp_path, yaml_value, mode):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"aiport:\n  camera_motion_events: {yaml_value}\n")
+    assert load_config(use_env=False).aiport.camera_motion_events == "off"
+    assert load_config(path, use_env=False).aiport.camera_motion_events == mode
+
+
+@pytest.mark.parametrize("value", ["on", "true", "sometimes", "0"])
+def test_invalid_camera_motion_mode(tmp_path, value):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"aiport:\n  camera_motion_events: {value}\n")
+    with pytest.raises(ValueError, match="camera_motion_events"):
+        load_config(path, use_env=False)

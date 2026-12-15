@@ -1,0 +1,252 @@
+---
+title: After adopting in Protect
+description: Adopt Keystone in UniFi Protect, turn on each feature in Keystone and Protect, troubleshoot, reset adoption, and remove Keystone cleanly.
+icon: CheckCircle2
+---
+
+Every install ends the same way: Protect adopts Keystone as an AI Key, and you turn on the features you want in both Keystone and Protect. This page covers adoption, the default for every feature, how to apply changes, troubleshooting, resetting adoption and removing Keystone.
+
+## Adopt Keystone in Protect [#adopt]
+
+<Steps>
+<Step>
+
+### Adopt the AI Key
+
+Open **UniFi Protect → UniFi Devices**. Keystone appears as an **AI Key** at its host's IP address. Select **Adopt**. Initial credentials are `ubnt` / `ubnt` if Protect asks for them, and Protect rotates them automatically on adoption.
+
+</Step>
+<Step>
+
+### Turn on Basic Understanding
+
+Open **Settings → Intelligence** and turn on **Basic Understanding** (on Protect 7.3, **Basic Object Recognition**). Then turn on **Smart Detections** for each camera you want to search. On Protect 7.4 and later, read the [Basic Understanding note](#protect-7-4-basic-understanding) below.
+
+</Step>
+<Step>
+
+### Test a search
+
+Let a camera detect something new, then search for it in Protect's search bar with **Find Anything**. The first search can take a few seconds while the search text model loads. Events from before adoption only appear after you turn on [backfill](/docs/features/find-anything/#backfill).
+
+</Step>
+</Steps>
+
+Protect finds a new AI Key by UDP broadcast on port `10001`, so it can't see Keystone on another VLAN on its own. See [Adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vlans).
+
+## Protect 7.4 and Basic Understanding [#protect-7-4-basic-understanding]
+
+<Callout type="warn" title="Protect 7.4+ (Basic Understanding)">
+
+UniFi Protect 7.4 combined **Object Indexing**, **AI Summary**, and **Speech to Text** into a single **Settings → Intelligence → Basic Understanding** (*"Basic Object Recognition"*) card. There are no separate AI Summary or Speech-to-Text toggles.
+
+On a fresh adoption, **Basic Understanding** can appear **On (All)** even though **AI Summary** and **Speech to Text** are still off underneath (Protect will not send `speechToText` jobs until Speech to Text is enabled). To turn all three on for all supported cameras, toggle **Basic Understanding** **Off**, then back **On**, and click **Apply Changes**. Or switch it to **Selected Only** to reveal and toggle the individual **Object Indexing**, **Speech to Text**, and **AI Summary** icons per camera.
+
+</Callout>
+
+## Feature defaults [#feature-defaults]
+
+The table below shows the defaults for the sample `config.yaml`. The guided installers for Docker Compose, Proxmox and Debian/Ubuntu ask which optional features to turn on. The **Home Assistant OS app** starts with Speech-to-Text, License Plate Recognition, Enhance Face, Face Recognition and AI Port enabled, and with backfill of older events off. Use its [Configuration switches](/docs/install/home-assistant/#feature-switches) to manage them. The [Unraid template](/docs/install/unraid/) starts with Speech-to-Text, License plate recognition and Enhance Face on, and Face recognition and AI Port off.
+
+Event descriptions require a vision server (Ollama, an OpenAI-compatible server, OpenAI or Anthropic) or the built-in OpenVINO model.
+
+| Feature | Default | Turn on in `config.yaml` | Turn on in UniFi Protect |
+| --- | --- | --- | --- |
+| **[Find Anything search](/docs/features/find-anything/)** | **On** | Already enabled (`embeddings.enabled: true`) | **Settings → Intelligence → Basic Understanding** *(7.3: Basic Object Recognition)*, plus Smart Detections on each camera |
+| **[Event descriptions](/docs/features/event-descriptions/)** | **Needs vision model** *(off if URL left blank)* | Set `vision.provider`, `vision.base_url`, and `vision.model` | **Settings → Intelligence → Basic Understanding** *(7.3: AI Summary; see the [Protect 7.4 note](#protect-7-4-basic-understanding))* |
+| **[Speech-to-Text](/docs/features/speech-and-audio/#speech-to-text)** *(event transcripts)* | Off | `stt.enabled: true` | **Settings → Intelligence → Basic Understanding** *(7.3: Speech-to-Text; see the [Protect 7.4 note](#protect-7-4-basic-understanding))*, plus **Speech** audio detection on cameras with a mic |
+| **[Face recognition](/docs/features/face-recognition/)** | Off | `faces.enabled: true` | G4/G5 cameras: **Legacy Camera Enhancement → Face Recognition**<br />Paired ONVIF cameras: **Face** smart detection |
+| **[License plates](/docs/features/license-plates/)** | Off | `lpr.enabled: true` | G4/G5 cameras: **Legacy Camera Enhancement → License Plate Recognition**<br />Paired ONVIF cameras: **License Plate** smart detection |
+| **[Enhance Face](/docs/features/face-recognition/#enhance-face)** | Off | `enhance.enabled: true` | **Enhance** button on face crops in Protect |
+| **[Third-party cameras (AI Port)](/docs/features/third-party-cameras/)** | Off | `aiport.enabled: true` | Adopt **AI Port** in **UniFi Devices**, pair ONVIF cameras, enable smart detections. See [Supported cameras](/docs/cameras/) |
+| **[Backfill older events](/docs/features/find-anything/#backfill)** | Off | `embeddings.retroactive_processing: true` | Protect backfills unindexed events automatically once enabled, on Protect 7.3.74 or later |
+
+## Apply configuration changes [#apply-changes]
+
+After editing `config.yaml`, restart Keystone. Protect picks up newly enabled features automatically, with no re-adoption needed.
+
+<Tabs items={['Docker Compose', 'Linux / Proxmox LXC', 'macOS LaunchDaemon', 'macOS Homebrew service', 'Unraid', 'Home Assistant OS']}>
+<Tab value="Docker Compose">
+
+```bash
+docker compose restart
+```
+
+Prefix it with `sudo` on TrueNAS SCALE.
+
+</Tab>
+<Tab value="Linux / Proxmox LXC">
+
+```bash
+systemctl restart keystone
+```
+
+</Tab>
+<Tab value="macOS LaunchDaemon">
+
+For a system LaunchDaemon (installed with `keystone macos install-daemons`):
+
+```bash
+sudo launchctl kickstart -k system/com.seearms.keystone
+```
+
+If AI Port settings changed, rerun `install-daemons` with your original flags instead.
+
+</Tab>
+<Tab value="macOS Homebrew service">
+
+For a Homebrew user service:
+
+```bash
+brew services restart keystone
+```
+
+</Tab>
+<Tab value="Unraid">
+
+Restart the Keystone container from the Unraid **Docker** tab.
+
+</Tab>
+<Tab value="Home Assistant OS">
+
+Save your changes on the app's **Configuration** tab, then restart Keystone from **Settings → Apps → Keystone → Info**.
+
+</Tab>
+</Tabs>
+
+Keystone ignores unknown YAML settings and warns about them at startup. Each warning identifies the setting by its full dotted key, such as `acceleration.ffmpeg_transcod`:
+
+```text
+Ignoring unknown YAML key 'acceleration.ffmpeg_transcod'
+```
+
+## Troubleshooting [#troubleshooting]
+
+See the full [Troubleshooting guide](/docs/troubleshooting/) for symptom-by-symptom fixes (Find Anything empty, Protect 7.4 toggles, VLANs/IPS, port 443 conflicts and GPU resets).
+
+<Callout type="idea" title="Not seeing descriptions or transcripts?">
+
+Open the Keystone dashboard (`:8088`). Every service card shows whether it's **Ready**, **Off / Disabled** (with the config key to turn it on), **Off in Protect** (when Protect itself has Speech-to-Text turned off), or reporting an error.
+
+</Callout>
+
+- **Reading descriptions in Protect.** In Protect's event player, click the **NeXT AI Summary** sparkle icon in the player toolbar to open saved event descriptions. It starts collapsed until clicked once.
+- **Speech-to-Text is not narration.** Speech-to-Text transcribes spoken audio from camera microphones into text. Keystone does not generate spoken audio narration of descriptions.
+- **Opening the dashboard.** The dashboard only answers on the Keystone host itself, at `http://127.0.0.1:8088`, with no login. From another computer, tunnel to it with `ssh -L 8088:127.0.0.1:8088 user@192.0.2.50` and open `http://127.0.0.1:8088`, or set `web.bind_host: 0.0.0.0` in `config.yaml` on a trusted LAN. In Home Assistant, open it with the app's **Open Web UI** button. It shows each service and the model behind it, every paired camera, and each caption, face, plate and sound as it arrives. The [dashboard demo](https://keystone.armstr.ng/demo/) shows it with sample data, and [Dashboard and integrations](/docs/features/dashboard-and-integrations/#dashboard) describes it in full.
+- **Adoption fails, or Find Anything returns nothing while descriptions work, across VLANs.** When your UniFi console is also the router for Keystone's VLAN, as a UDM or UCG often is, Protect connects from its own address on that VLAN. Add that address to `controller.trusted_peers`. See [Console as router](/docs/networking/ports-and-vlans/#console-as-router) and [UniFi IPS](/docs/networking/ports-and-vlans/#ips).
+
+## Resetting adoption [#resetting-adoption]
+
+If UniFi Protect flags a virtual device as *"Connected to another console"* or *"Reassign this device"* with no Forget/Remove button (for example after recreating a container or migrating consoles), or if an existing install goes offline with `close_code=1006` after upgrading to **UniFi Protect 7.4.118+**, stop Keystone and run `keystone reset-adoption`. It wipes only Keystone's MAC identity, device certificates, and controller TLS pins, and keeps downloaded models, your face gallery, activity history, and PostgreSQL search index.
+
+<Tabs items={['Docker Compose', 'Linux / Proxmox LXC', 'macOS Homebrew', 'Home Assistant']}>
+<Tab value="Docker Compose">
+
+Prefix each command with `sudo` on TrueNAS SCALE.
+
+```bash
+docker compose stop keystone
+docker compose run --rm keystone reset-adoption --yes
+docker compose up -d
+```
+
+</Tab>
+<Tab value="Linux / Proxmox LXC">
+
+For systemd installs:
+
+```bash
+systemctl stop keystone
+/opt/keystone/venv/bin/keystone reset-adoption -c /etc/keystone/config.yaml --state-dir /var/lib/keystone --yes
+systemctl start keystone
+```
+
+</Tab>
+<Tab value="macOS Homebrew">
+
+With system LaunchDaemons:
+
+```bash
+plist=/Library/LaunchDaemons/com.seearms.keystone.plist
+config=$(/usr/bin/plutil -extract ProgramArguments.3 raw "$plist") &&
+  sudo launchctl bootout system/com.seearms.keystone &&
+  env -u KEYSTONE_STATE_DIR keystone reset-adoption -c "$config"
+sudo launchctl bootstrap system "$plist"
+```
+
+</Tab>
+<Tab value="Home Assistant">
+
+Open **Advanced SSH & Web Terminal** (with **Protection mode** off). First capture Keystone's image and `/data` mount while it is running:
+
+```bash
+container=$(docker ps --filter name=keystone --format '{{.Names}}')
+image=$(docker inspect -f '{{.Config.Image}}' "$container")
+data=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "$container")
+```
+
+Stop the Keystone app from Home Assistant's **Info** tab so the daemon cannot write `device-state.json` back, then run `reset-adoption` against `/data` and start the app again:
+
+```bash
+docker run --rm -v "$data:/data" --entrypoint /app/ha-bin/keystone "$image" reset-adoption --yes
+```
+
+</Tab>
+</Tabs>
+
+Pass `--target aikey` or `--target aiport` to reset only one virtual device, or `--dry-run` to preview which files will be removed. Restarting generates fresh MAC(s) and certificates. If Protect still shows the old cached MAC card, hard-refresh your browser and restart UniFi Protect to clear its stale discovery entry. Then adopt Keystone again in **UniFi Devices**. See [`keystone reset-adoption`](/docs/reference/cli/#reset-adoption) for every option.
+
+## Removing Keystone [#removing-keystone]
+
+While Keystone is running, remove the **AI Key** and any virtual **AI Ports** you used in **UniFi Protect → UniFi Devices**. Protect sends a `factoryReset` to each device. Keystone clears its adoption state, keeps its MAC address, and waits for adoption again. The AI Port also clears its camera pairings. Then stop and uninstall Keystone as below.
+
+If you removed a device while Keystone was stopped and reuse its state on a later install, run the `keystone reset-adoption` command for your install from [Resetting adoption](#resetting-adoption) before adopting again.
+
+Deleting Keystone's search database removes its indexed results from **Find Anything**. Protect keeps its recordings and events.
+
+### Docker Compose [#remove-docker-compose]
+
+Run `docker compose down` from the Compose directory with the same `-f` options you used to start it. This removes the `keystone` and `keystone-postgres` containers. If you used the standalone AI Port Compose file, also run:
+
+```bash
+docker compose -p keystone-aiport-2 -f docker-compose.aiport.yml down
+```
+
+To erase the data and settings, delete the host directories `./state`, `./pgdata` and `./state-aiport-2` (if used), and the setup files `./config.yaml` and `./.env`.
+
+### Linux / Proxmox LXC [#remove-linux]
+
+If `scripts/proxmox-lxc.sh` created a dedicated container, destroy it in Proxmox. On a host or container you are keeping:
+
+1. Run `sudo systemctl disable --now keystone`.
+2. Delete `/etc/systemd/system/keystone.service` and run `sudo systemctl daemon-reload`.
+3. Remove `/opt/keystone` and, to erase settings and state, `/etc/keystone/config.yaml` and `/var/lib/keystone`.
+
+To erase the search index, drop the `unifi-protect` database on the PostgreSQL cluster serving port `5432`, then drop the `unifi-protect` and `keystone` roles if they were created for this install.
+
+If you keep PostgreSQL, remove the installer's `conf.d/keystone.conf` and the block from `# BEGIN keystone` to `# END keystone` in the cluster's `pg_hba.conf`. Restart the cluster. Remove `/etc/postgresql-common/createcluster.d/keystone.conf` to clear the installer's defaults for new clusters. If nothing else uses PostgreSQL, you can turn it off with `sudo systemctl disable --now postgresql`.
+
+### Unraid [#remove-unraid]
+
+Stop and remove the Keystone container in Unraid. To erase its settings, state and bundled search database, delete its Appdata directory (default `/mnt/user/appdata/keystone`). If you configured an [external PostgreSQL server](/docs/networking/external-postgresql/), the search database lives on that server.
+
+### Home Assistant OS [#remove-home-assistant]
+
+Include Keystone in a Home Assistant backup first if you want to keep its settings and database. After removing the devices in Protect, stop and uninstall the Keystone app.
+
+### macOS Homebrew [#remove-macos]
+
+1. To erase the search index, first drop the `unifi-protect` database in the cluster selected during `keystone macos setup` while PostgreSQL is still running, then drop the `unifi-protect` and `keystone` roles there if they were created for this install.
+2. For system LaunchDaemons, run `sudo "$(brew --prefix)/bin/keystone" macos uninstall-daemons`. This also stops the PostgreSQL and optional Ollama jobs that Keystone installed. If you use a Homebrew user service, run `brew services stop keystone` instead.
+3. Run `brew uninstall keystone`.
+4. If you passed `--configure-power` to `install-daemons`, restore your sleep settings with `pmset` or in System Settings.
+
+To erase Keystone's local files, remove `etc/keystone/config.yaml`, `var/lib/keystone` and `var/log/keystone` under `$(brew --prefix)` (or the config and state paths you set).
+
+If you keep using that PostgreSQL cluster, drop the database and roles first as above. Then remove the blocks from `# BEGIN keystone` to `# END keystone` in `postgresql.conf`, `pg_hba.conf` and `pg_ident.conf`. Remove `keystone.conf`, `keystone-server.crt` and `keystone-server.key` from the cluster's data directory, then restart the cluster.
+
+<Callout type="error" title="Drop the roles before removing the pg_hba.conf block">
+
+Keystone's `pg_hba.conf` block is what rejects other logins as `unifi-protect` and `keystone`. Removing it while those roles remain can allow local logins without a password.
+
+</Callout>

@@ -19,7 +19,14 @@ import yaml
 from . import doctor, macos_cli
 from .app import KeystoneRuntime
 from .brand import APP_NAME, APP_SLUG, APP_VERSION, env_var
-from .config import PROTECT_API_PORT, AiPortConfig, Config, DeviceConfig, load_config
+from .config import (
+    PROTECT_API_PORT,
+    AiPortConfig,
+    Config,
+    DeviceConfig,
+    is_ubiquiti_mac,
+    load_config,
+)
 from .discovery import DiscoveryTarget, send_discovery_announce
 from .macos_power import prevent_idle_sleep
 from .ort_runtime import GPU_WATCHDOG, exit_for_restart
@@ -37,6 +44,21 @@ def _setup_logging(level: str) -> None:
         format="%(asctime)s %(levelname)-7s [%(name)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+
+
+def _load_cli_config(
+    path: str | Path | None, *, log_level: str | None = None, report_env: bool = False,
+) -> Config:
+    yaml_warnings: list[str] = []
+    env_messages: list[tuple[int, str]] = []
+    cfg = load_config(path, yaml_warnings=yaml_warnings, env_messages=env_messages if report_env else None)
+    _setup_logging(log_level or cfg.log_level)
+    config_log = logging.getLogger("keystone.config")
+    for message in yaml_warnings:
+        config_log.warning("%s", message)
+    for level, message in env_messages:
+        config_log.log(level, "%s", message)
+    return cfg
 
 
 async def _run_daemon(config: Config) -> None:
@@ -64,8 +86,7 @@ async def _run_daemon(config: Config) -> None:
 
 
 def _cmd_trust(args: argparse.Namespace) -> int:
-    cfg = load_config(args.config)
-    _setup_logging(cfg.log_level)
+    cfg = _load_cli_config(args.config)
     channels = [
         ("control", cfg.controller.control_port, args.control_fingerprint or cfg.controller.control_fingerprint),
     ]
@@ -208,8 +229,7 @@ def _cmd_faces(args: argparse.Namespace) -> int:
 
     from .face import FaceRecognizer, load_image
 
-    cfg = load_config(args.config)
-    _setup_logging("WARNING" if args.faces_cmd == "test" and args.json else cfg.log_level)
+    cfg = _load_cli_config(args.config, log_level="WARNING" if args.faces_cmd == "test" and args.json else None)
     recognizer = FaceRecognizer(cfg.faces, acceleration=cfg.acceleration)
     recognizer.analyzer.prepare_sync()
     if args.faces_cmd in ("list", "sync"):
@@ -389,16 +409,21 @@ def _cmd_reset_adoption(args: argparse.Namespace) -> int:
     def _warn_static_macs() -> None:
         if cfg is None:
             return
-        if args.target in ("all", "aikey") and cfg.device.mac:
-            print(
-                f"Warning: device.mac is pinned to {cfg.device.mac} in config; "
-                "clear or change it if you need a fresh AI Key MAC.",
-                file=sys.stderr,
+        for scope, key, mac in (
+            ("aikey", "device.mac", cfg.device.mac),
+            ("aiport", "aiport.mac", cfg.aiport.mac),
+        ):
+            if args.target not in ("all", scope) or not mac:
+                continue
+            label = "AI Key" if scope == "aikey" else "AI Port"
+            extra = (
+                " (Protect 7.4.118+ refuses non-Ubiquiti MAC prefixes)"
+                if not is_ubiquiti_mac(mac)
+                else ""
             )
-        if args.target in ("all", "aiport") and cfg.aiport.mac:
             print(
-                f"Warning: aiport.mac is pinned to {cfg.aiport.mac} in config; "
-                "clear or change it if you need a fresh AI Port MAC.",
+                f"Warning: {key} is pinned to {mac} in config{extra}; "
+                f"clear or change it if you need a fresh {label} MAC.",
                 file=sys.stderr,
             )
 
@@ -507,11 +532,10 @@ def _read_persisted_device_state(state_dir: Path, configured_mac: str) -> tuple[
 def _cmd_announce(args: argparse.Namespace) -> int:
     config_path = macos_cli.default_config_path(args.config)
     try:
-        cfg = load_config(config_path)
+        cfg = _load_cli_config(config_path)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         print(f"announce: {exc}", file=sys.stderr)
         return 1
-    _setup_logging(cfg.log_level)
 
     host = (args.host or cfg.controller.host or "").strip()
     if not host:
@@ -714,8 +738,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "faces":
         return _cmd_faces(args)
     if args.subcommand == "run":
-        cfg = load_config(args.config)
-        _setup_logging(cfg.log_level)
+        cfg = _load_cli_config(args.config, report_env=True)
         asyncio.run(_run_daemon(cfg))
         return 0
     return 1

@@ -2,6 +2,7 @@ import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
+from keystone_perception import MultimodalEmbedder
 
 from keystone.ram_tags import RamTagVocabulary
 from keystone.wildlife import (
@@ -33,7 +34,7 @@ def vector(i):
     ],
 )
 async def test_classification_and_prompt_cache(name, tag, predator):
-    embed = AsyncMock()
+    embed = AsyncMock(spec=MultimodalEmbedder)
     embed.embed_text.side_effect = [vector(i) for i in range(len(SPECIES) + 3)]
     classifier = WildlifeClassifier(embed, RamTagVocabulary())
     crop = vector(SPECIES.index(name))
@@ -52,7 +53,7 @@ async def test_classification_and_prompt_cache(name, tag, predator):
 
 
 async def test_classifier_abstains_on_narrow_species_margin():
-    embed = AsyncMock()
+    embed = AsyncMock(spec=MultimodalEmbedder)
     embed.embed_text.side_effect = [vector(i) for i in range(len(SPECIES) + 3)]
     classifier = WildlifeClassifier(embed, RamTagVocabulary())
     bobcat_idx = SPECIES.index("bobcat")

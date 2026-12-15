@@ -1,0 +1,204 @@
+---
+title: Ports, VLANs and firewalls
+description: The ports Keystone and UniFi Protect use, how to adopt Keystone from another VLAN, and the UniFi firewall and IPS settings that can block it.
+icon: Network
+---
+
+When Keystone and your Protect console share one flat LAN, there is nothing to configure: Protect discovers Keystone by broadcast and connects on the ports below. When they sit on different VLANs, or a firewall sits between them, you need to do three things:
+
+1. Allow the connections in the [ports table](#ports) between the two networks.
+2. Get discovery to Protect once, so the unadopted AI Key appears in Protect ([Adopting across VLANs](#adopting-across-vlans)).
+3. Check the UniFi-specific traps: a console that is also the router ([trusted peers](#console-as-router)), [intrusion prevention](#ips) and the [Gateway zone](#firewall-rules).
+
+## Required network ports [#ports]
+
+<NetworkDiagram />
+
+| Direction | Port | Purpose |
+| --- | --- | --- |
+| Keystone → Protect | `TCP 443` | Optional Protect API lookup for paired camera names |
+| Keystone → Protect | `TCP 7442` | UCP4 control WebSocket (`ds`) and AI Port avclient WSS |
+| Keystone → Protect | `TCP 7443` | Find Anything NL Search WebSocket |
+| Keystone → Protect | `TCP 7444` | Media export downloads and RAM callbacks |
+| Keystone → Protect | `TCP 7550` / `7551` | AI Port `extendedFlv` video ingest (`ms`, when the AI Port is enabled) |
+| Keystone → Protect | `TCP 7447` | RTSP restream of UniFi cameras paired with the AI Port |
+| Keystone → Protect | `TCP 7441` | RTSPS restream of those cameras instead of 7447, when `aiport.restream_tls: true` (`KEYSTONE_AIPORT_RESTREAM_TLS`) |
+| Protect → Keystone | `TCP 8080` | AI Key adoption management HTTPS (`/api/info`, `/api/adopt`, `/api/readopt`) |
+| Protect → Keystone | `TCP 443` | AI Port adoption management HTTPS (`/api/1.2/login`, `/api/1.2/manage`, when the AI Port is enabled) |
+| Protect → Keystone | `TCP 5432` | PostgreSQL + `pgvector` over TLS for Protect 7.3+ Find Anything (`isSearchHost`) |
+| Protect ↔ Keystone | `UDP 10001` | Ubiquiti v1 LAN discovery (required for initial AI Key adoption; Protect probes from an ephemeral UDP port) |
+| Keystone → Protect | `UDP <Protect ephemeral port>` | Optional unicast cross-VLAN discovery (`keystone announce` / `device.discovery_controller_port`, initial adoption only) |
+
+Protect always adopts an AI Key on `8080`, adopts an AI Port on `443` and connects to the search database on `5432`. None of these can be changed, and all three must be on the same IP address. If another service on the host already uses one of them, see [shared Docker hosts](/docs/install/docker/#shared-docker-hosts) or [Kubernetes and dedicated IPs](/docs/networking/kubernetes-and-dedicated-ips/).
+
+## Adopting across VLANs [#adopting-across-vlans]
+
+UniFi Protect only learns an unadopted AI Key's IP address from UDP `10001` discovery. Connections on `:7442` before adoption are rejected before Protect stores the IP.
+
+<Callout type="warn" title="Nothing appears in Protect until discovery reaches it">
+On a separate VLAN, Keystone does not show up in **UniFi Protect → UniFi Devices** until discovery reaches Protect through one of the two options below.
+</Callout>
+
+Discovery is only needed **once**, for the initial adoption. Afterward, Keystone reconnects across VLANs over TCP (`:7442`/`:7443`/`:7444`) permanently. Whichever option you use, also allow the connections in the [ports table](#ports) between the two VLANs.
+
+### Option 1: relay UDP 10001 (automatic) [#udp-relay]
+
+Relay UDP `10001` (`233.89.188.1` / broadcast) between Protect's VLAN and Keystone's VLAN, for example with `udp-broadcast-relay-redux`. Keystone replies unicast to Protect's ephemeral source port.
+
+### Option 2: unicast announce (no relay needed) [#unicast-announce]
+
+Send Protect a discovery packet directly with [`keystone announce`](/docs/reference/cli/#announce).
+
+<Steps>
+<Step>
+
+### Find Protect's discovery port
+
+SSH into your Protect console and run:
+
+```bash
+ss -ulpn | grep unifi-protect
+```
+
+This shows `unifi-protect`'s current ephemeral UDP discovery port: the non-loopback UDP port in the local address column. For example, `*:54321` means the port is `54321`. The port changes if `unifi-protect` restarts, so look it up again right before you announce.
+
+</Step>
+<Step>
+
+### Allow it through the firewall
+
+Allow UDP from Keystone → Protect on that port.
+
+</Step>
+<Step>
+
+### Send the announcement
+
+While Keystone is running, send a discovery packet. Replace `<PROTECT_UDP_PORT>` with the port from the first step.
+
+<Tabs items={['Docker Compose', 'Unraid', 'Home Assistant OS', 'Linux / Proxmox LXC', 'macOS Homebrew', 'Manual Python']}>
+<Tab value="Docker Compose">
+
+```bash
+docker exec keystone keystone announce --port <PROTECT_UDP_PORT>
+```
+
+On TrueNAS SCALE, prefix the command with `sudo`.
+
+</Tab>
+<Tab value="Unraid">
+
+For the `keystone-aio` container:
+
+```bash
+docker exec -u keystone Keystone keystone announce --port <PROTECT_UDP_PORT>
+```
+
+</Tab>
+<Tab value="Home Assistant OS">
+
+Including Home Assistant Green. Run this in the **Advanced SSH & Web Terminal** app with **Protection mode** off:
+
+```bash
+container=$(docker ps --filter name=keystone --format '{{.Names}}')
+docker exec "$container" keystone announce --port <PROTECT_UDP_PORT>
+```
+
+`keystone` is not installed in the Home Assistant terminal shell itself. See the [Home Assistant OS cross-VLAN walkthrough](/docs/install/home-assistant/#adopting-across-vlans) for step-by-step instructions, including the extra `-e` flags needed on app `0.1.10` and earlier.
+
+</Tab>
+<Tab value="Linux / Proxmox LXC">
+
+For the systemd install:
+
+```bash
+KEYSTONE_STATE_DIR=/var/lib/keystone /opt/keystone/venv/bin/keystone announce -c /etc/keystone/config.yaml --port <PROTECT_UDP_PORT>
+```
+
+</Tab>
+<Tab value="macOS Homebrew">
+
+```bash
+keystone announce -c "$(brew --prefix)/etc/keystone/config.yaml" --port <PROTECT_UDP_PORT>
+```
+
+</Tab>
+<Tab value="Manual Python">
+
+```bash
+keystone announce -c config.yaml --port <PROTECT_UDP_PORT>
+```
+
+</Tab>
+</Tabs>
+
+</Step>
+<Step>
+
+### Check the output
+
+Check that the printed `... to <IP>:<PORT>` line shows your Protect console's IP and UDP port. Then open **UniFi Protect → UniFi Devices** and adopt Keystone.
+
+</Step>
+</Steps>
+
+### Alternative: set discovery_controller_port [#discovery-controller-port]
+
+Instead of running `keystone announce`, you can have Keystone announce itself. Add `discovery_controller_port` under `device:` in your `config.yaml`, then restart Keystone:
+
+```yaml title="config.yaml"
+device:
+  discovery_controller_port: 54321  # replace with your Protect UDP port; remove after adopting
+```
+
+| Platform | Config file |
+| --- | --- |
+| Docker Compose | `./config.yaml` |
+| Linux / Proxmox LXC | `/etc/keystone/config.yaml` |
+| macOS Homebrew | `$(brew --prefix)/etc/keystone/config.yaml` |
+| Unraid | `/mnt/user/appdata/keystone/config.yaml` |
+| Home Assistant app | [`/data/config.yaml`](/docs/install/home-assistant/#advanced-settings) |
+
+In a container you can set `KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT=<PROTECT_UDP_PORT>` in its environment instead of editing the file.
+
+Keystone sends periodic unicast discovery packets while it is unadopted and stops automatically once all enabled targets are adopted. In most setups, the one-shot `keystone announce` command is simpler because it needs no file edits or restart.
+
+### AI Key and AI Port together [#ai-port-discovery]
+
+When `aiport.enabled: true`, the same announcement covers both the AI Key and the AI Port. Verify that both appear in Protect's **UniFi Devices** list, or in Keystone's dashboard or `/api/status`.
+
+## When the Protect console is also the router [#console-as-router]
+
+When the Protect console is also the router for Keystone's VLAN, as a UDM or UCG often is, Protect connects to Keystone from the console's address on that VLAN, not from `controller.host`. Keystone rejects that address until you allow it.
+
+- Keep `controller.host` set to Protect's address.
+- Add the console's address on Keystone's VLAN to `controller.trusted_peers` (or **Trusted peer IPs** in the Home Assistant app's [**Configuration**](/docs/install/home-assistant/#configuration) tab).
+
+Keystone logs the rejected address as:
+
+```text
+Rejected /api/adopt from unauthorized peer <IP>
+```
+
+PostgreSQL needs the same address. Without it, adoption and captions work but Find Anything returns nothing. The dashboard's **Find Anything** card reports **Protect can't reach database** when Protect fails to connect.
+
+After changing `controller.trusted_peers`, apply it to PostgreSQL:
+
+- Debian, Ubuntu and Proxmox LXC installs: rerun `install.sh` (inside the container on Proxmox).
+- macOS: rerun `keystone macos setup`.
+- `keystone-aio` (Unraid, dedicated-IP containers) and the Home Assistant app: restart the container or app. They regenerate the PostgreSQL rules on every start.
+- Docker Compose with the separate PostgreSQL container: see [changing trusted peers](/docs/install/docker/#trusted-peers).
+
+The [security defaults](/docs/reference/architecture-and-security/#adoption-sources) describe how Keystone checks adoption sources.
+
+## UniFi intrusion prevention (IPS) [#ips]
+
+UniFi intrusion prevention (IPS) can drop Protect's connections to Keystone on TCP `5432` even when a firewall rule allows them. Look for signature **2010939**, "ET SCAN Suspicious inbound to PostgreSQL port 5432".
+
+Captions can still work while Find Anything returns nothing, and the dashboard's **Find Anything** card reports a database connection problem.
+
+To fix it, suppress that signature for Keystone's IP or exclude Keystone's network from IPS. Then restart Keystone so Protect reconnects.
+
+## Firewall rules for ports 7442–7444 [#firewall-rules]
+
+To allow Keystone to reach Protect on `7442–7444/TCP` across VLANs, add a rule targeting the **Gateway** zone (**LAN Local** on older UniFi setups) alongside any inter-VLAN rules. When your UniFi console is also the gateway, Protect runs on the gateway itself, so inter-VLAN rules alone do not cover connections to it.

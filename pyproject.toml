@@ -9,8 +9,8 @@ dynamic = ["version"]
 description = "Open-source local AI Key and AI Port for UniFi Protect: motion-aware VLM descriptions, native tag mapping, CLIP Find Anything search, and ONVIF YOLOX object detection."
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE"]
-authors = [{ name = "seeARMS" }]
+license-files = ["LICENSE", "NOTICE", "packages/keystone-perception/NOTICE"]
+authors = [{ name = "Colin Armstrong", email = "colin@armstr.ng" }]
 requires-python = ">=3.12"
 keywords = ["unifi-protect", "ai-key", "ai-port", "ollama", "clip", "yolox", "onvif", "local-ai"]
 classifiers = [
@@ -24,7 +24,7 @@ classifiers = [
     "Topic :: Multimedia :: Video",
 ]
 dependencies = [
-    "aiohttp>=3.10,<4",
+    "aiohttp>=3.12.8,<4",
     "cryptography>=43,<51",
     "pillow>=10,<14",
     "pyyaml>=6.0,<7",
@@ -48,27 +48,36 @@ coreai = [
 openvino = [
     "onnxruntime-openvino>=1.21.0",
     "openvino>=2025.0.0",
+    # vision.provider: openvino (built-in Qwen3-VL caption model); pulls a matching openvino
+    "openvino-genai>=2026.2.0",
 ]
 
 [project.scripts]
 keystone = "keystone.cli:main"
 
+# python -m keystone_perception.server offers Keystone's local YOLOX and CLIP models.
+[project.entry-points."keystone_perception.local_models"]
+keystone = "keystone.perception_models:local_models"
+
 [project.urls]
-Homepage = "https://github.com/seeARMS/keystone"
+Homepage = "https://keystone.armstr.ng"
 Repository = "https://github.com/seeARMS/keystone"
 Issues = "https://github.com/seeARMS/keystone/issues"
+Author = "https://armstr.ng"
 
 [tool.setuptools.dynamic]
 version = { attr = "keystone.brand.APP_VERSION" }
 
+# Keystone ships keystone-perception (packages/keystone-perception) inside its own
+# distribution, so every installer keeps working from this one pyproject.toml.
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["src", "packages/keystone-perception/src"]
 
 [tool.setuptools.package-data]
-keystone = ["data/*.txt", "data/*.sql", "ui/*.html"]
+keystone = ["data/*.txt", "data/*.sql", "data/*.json", "ui/*.html"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "packages/keystone-perception/tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 

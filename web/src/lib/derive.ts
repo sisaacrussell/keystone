@@ -1,4 +1,4 @@
-import { fmtBytes, fmtInt, fmtLatency, num } from "@/lib/format"
+import { fmtAge, fmtBytes, fmtInt, fmtLatency, num } from "@/lib/format"
 import type {
   AccelerationStatus,
   AiPortStatus,
@@ -8,6 +8,7 @@ import type {
   KeystoneStatus,
   PairedCamera,
   PlateRead,
+  VisionLocalStatus,
   WorkerStatus,
 } from "@/lib/types"
 
@@ -178,10 +179,14 @@ const MODEL_LABELS: Record<string, string> = {
   faceEnhancer: "Face enhancer",
   sttEncoder: "Whisper encoder",
   sttDecoder: "Whisper decoder",
+  visionCaptioner: "Caption model",
 }
 
 /** Providers only used when selected explicitly (acceleration.provider), as shown by providerLabel. */
 const GPU_PROVIDERS = ["CUDA", "MIGraphX"]
+// Detections from frames delayed this long in the decoder reach Protect noticeably late.
+const ANALYZER_LAG_WARN_MS = 5_000
+const ANALYZER_DROPPED_WARN_COUNT = 5
 
 const COREML_UNITS: Record<string, string> = {
   CPUAndNeuralEngine: "ANE",
@@ -694,6 +699,33 @@ export function deriveServices(
 
   // Virtual AI Port X
   const paired = Array.isArray(ap.pairedCameras) ? ap.pairedCameras : []
+  const stalledNames: string[] = []
+  const incompatibleNames: string[] = []
+  const laggingNames: string[] = []
+  const skippingNames: string[] = []
+  for (const cam of paired) {
+    if (!cam) continue
+    const lagMs = num(cam.analyzerLagMs)
+    const droppedRecent = num(cam.analyzerDroppedRecent)
+    const hasLagOrDrop = lagMs >= ANALYZER_LAG_WARN_MS || droppedRecent >= ANALYZER_DROPPED_WARN_COUNT
+    if (!cam.analyzerStalled && !cam.avcIncompatible && !hasLagOrDrop) continue
+    const name = resolveCameraName(str(cam.deviceId), cam.name, status.cameras)
+    if (cam.avcIncompatible) incompatibleNames.push(name)
+    if (cam.analyzerStalled) {
+      stalledNames.push(name)
+    } else if (lagMs >= ANALYZER_LAG_WARN_MS) {
+      laggingNames.push(`${name} (${Math.round(lagMs / 1000)} s)`)
+    } else if (droppedRecent >= ANALYZER_DROPPED_WARN_COUNT) {
+      skippingNames.push(`${name} (${Math.round(droppedRecent)} skipped)`)
+    }
+  }
+  const accelerationHint = "Turn on hardware acceleration or use a smaller detector."
+  const apNotices = [
+    stalledNames.length && `No frames analyzed for at least three minutes on ${stalledNames.join(", ")}.`,
+    incompatibleNames.length && `High live view and recording are unavailable on ${incompatibleNames.join(", ")} because the main stream is not H.264. Set the camera's main stream encoding to H.264.`,
+    laggingNames.length && `In the last five minutes, analysis fell behind live video on ${laggingNames.join(", ")}, so detections reached Protect late. ${accelerationHint}`,
+    skippingNames.length && `In the last five minutes, analysis skipped frames to stay live on ${skippingNames.join(", ")}. ${accelerationHint}`,
+  ].filter(Boolean)
   const pkg = packageDetector(ap)
   const pkgTotal = totalPackages(ap)
   const apChips: Chip[] = []
@@ -719,13 +751,16 @@ export function deriveServices(
     { label: "Plates", value: fmtInt(totalPlates(ap)) },
   ]
   if (pkgTotal > 0 || pkg.enabled) apStats.push({ label: "Packages", value: fmtInt(pkgTotal) })
+  const cameraWarning = stalledNames.length ? "No analyzed frames"
+    : incompatibleNames.length ? "H.264 required"
+      : laggingNames.length || skippingNames.length ? "Analysis behind" : undefined
   const aiport: ServiceView = {
     id: "aiport",
     title: "Virtual AI Port",
     ...(!ap.enabled
       ? { tone: "off" as const, state: "Off" }
       : ap.connected
-        ? { tone: "ok" as const, state: "Online" }
+        ? { tone: cameraWarning ? "warn" : "ok", state: cameraWarning ?? "Online" }
         : ap.lastError
           ? { tone: "error" as const, state: "Error" }
           : { tone: "warn" as const, state: "Ready to adopt" }),
@@ -735,6 +770,8 @@ export function deriveServices(
     rows: ap.enabled ? [{ label: "MAC", value: str(ap.mac) || "—" }] : [],
     stats: ap.enabled ? apStats : undefined,
     disabledHint: ap.enabled ? undefined : "aiport.enabled: true",
+    notice: ap.enabled && apNotices.length ? apNotices.join(" ") : undefined,
+    noticeLabel: incompatibleNames.length ? "Cameras" : "Camera analysis",
     error: errorText(ap.lastError),
     raw: (({ pairedCameras: _omit, ...rest }) => rest)(ap),
   }
@@ -751,10 +788,51 @@ export function deriveServices(
   const layout = str(vis.frameLayout || vis.layout) || (num(vis.maxFrames) > 0 ? `${num(vis.maxFrames)}-frame` : "")
   const streak = captionFailureStreak(wrk)
   const authError = errorText(vis.lastError)
-  const visionFailing = vis.ready === false || streak >= JOB_FAILING_AFTER
+  const local = vis.local ? obj<VisionLocalStatus>(vis.local) : undefined
+  const localState = str(local?.state)
+  // The built-in model downloading or compiling is progress, not a failure.
+  const localStarting = Boolean(local) && ["idle", "downloading", "loading"].includes(localState)
+  // A failed caption leaves the model idle until the next one reloads it, so a streak still counts.
+  const visionFailing = (!localStarting && vis.ready === false) || streak >= JOB_FAILING_AFTER
   const legacyProtect = isPre74Protect(ctrl.protectVersion)
   const protectAiSummaryOff =
     vOn && (vis.protectAiSummary === false || ctrl.protectAiSettings?.aiSummary === false)
+  const localDevice = str(local?.device).toUpperCase()
+  const localFellBack = Boolean(local?.fallbackReason) && localDevice === "CPU"
+  const localProvider = localDevice ? `OpenVINOExecutionProvider(${localDevice})` : "OpenVINO"
+  const localChip: Chip = {
+    label: providerLabel(localProvider),
+    tone: localFellBack ? "warn" : providerIsHardware(localProvider) ? "info" : "neutral",
+    ...(local?.fallbackReason
+      ? { title: `Requested ${str(local.requestedDevice)}: ${str(local.fallbackReason)}` }
+      : {}),
+  }
+  const localSub =
+    localState === "ready"
+      ? local?.repo ? `int4 · ${fmtBytes(local.sizeBytes)}` : "Local folder"
+      : localState === "downloading"
+        ? "Downloading model"
+        : localState === "loading"
+          ? "Compiling for the device"
+          : localState === "failed"
+            ? "Failed to load"
+            : "Loads on first caption"
+  const localRows: Row[] = local
+    ? [
+        ...(local.loadSeconds != null
+          ? [{ label: "Load time", value: fmtLatency(num(local.loadSeconds) * 1000) }]
+          : []),
+        ...(local.revision ? [{ label: "Revision", value: str(local.revision), title: str(local.repo) }] : []),
+      ]
+    : []
+  const localProgress: ServiceView["progress"] =
+    localState === "downloading" && num(local?.sizeBytes) > 0
+      ? {
+          label: "Downloading caption model",
+          detail: `${fmtBytes(local?.downloadedBytes ?? 0)} of ${fmtBytes(local?.sizeBytes)}`,
+          pct: Math.min(100, Math.round((num(local?.downloadedBytes) / num(local?.sizeBytes)) * 100)),
+        }
+      : undefined
   const vision: ServiceView = {
     id: "vision",
     title: "Vision captions",
@@ -762,22 +840,25 @@ export function deriveServices(
       ? { tone: "off" as const, state: "Disabled" }
       : visionFailing
         ? { tone: "error" as const, state: "Failing" }
-        : wActive > 0
+        : localState === "downloading" || localState === "loading"
+          ? { tone: "info" as const, state: localState === "downloading" ? "Downloading" : "Loading" }
+          : wActive > 0
           ? { tone: "info" as const, state: "Running" }
           : { tone: "ok" as const, state: "Ready" }),
     ...(vOn && authError
-      ? { error: authError, errorLabel: "Vision backend error" }
+      ? { error: authError, errorLabel: local ? "Caption model error" : "Vision backend error" }
       : vOn && streak > 0 && str(wrk.captionLastError)
         ? {
             error: str(wrk.captionLastError),
             errorLabel: visionFailing ? `${streak} caption jobs failed in a row` : "Last caption job failed",
           }
         : {}),
-    headline: vOn ? vModel : undefined,
-    headlineMono: true,
+    headline: vOn ? (local ? str(local.label) || vModel : vModel) : undefined,
+    headlineSub: vOn && local ? localSub : undefined,
+    headlineMono: !local,
     chips: vOn
       ? [
-          { label: vProvider, tone: "neutral" },
+          local ? localChip : { label: vProvider, tone: "neutral" as const },
           ...(layout ? [{ label: layout, tone: "info" as const }] : []),
           ...(protectAiSummaryOff
             ? [
@@ -792,7 +873,10 @@ export function deriveServices(
             : []),
         ]
       : [],
-    rows: vOn ? [{ label: "Latency", value: `${fmtLatency(lat.avg)} avg · ${fmtLatency(lat.last)} last` }] : [],
+    rows: vOn
+      ? [{ label: "Latency", value: `${fmtLatency(lat.avg)} avg · ${fmtLatency(lat.last)} last` }, ...localRows]
+      : [],
+    progress: vOn ? localProgress : undefined,
     stats: vOn
       ? [
           { label: "Active", value: fmtInt(wActive), tone: wActive > 0 ? "info" : undefined },
@@ -801,7 +885,7 @@ export function deriveServices(
           { label: "Failed", value: fmtInt(wFailed), tone: wFailed > 0 ? "error" : undefined },
         ]
       : undefined,
-    disabledHint: vOn ? undefined : "vision.provider, base_url, model",
+    disabledHint: vOn ? undefined : "vision.provider, base_url, model (or provider: openvino)",
     raw: { ...vis, worker: wrk },
   }
 
@@ -825,7 +909,35 @@ export function deriveServices(
   const rFailed = Math.trunc(num(wrk.retroactiveFailed))
   const rImages = Math.trunc(num(wrk.retroactiveImagesIndexed))
   const rTotal = rDone + rQueued
+  const searchDb = status.searchDb
+  const dbState = searchDb?.state
+  let dbLabel = "Not checked"
+  let dbIssue: Pick<ServiceView, "tone" | "state"> | undefined
+  switch (dbState) {
+    case "waiting":
+      dbLabel = "Waiting for Protect"
+      break
+    case "connected": {
+      const age = searchDb?.lastSessionSecondsAgo
+      dbLabel = typeof age === "number" ? `Protect connected ${fmtAge(age)}` : "Protect connected"
+      break
+    }
+    case "unreachable":
+      dbLabel = "Protect can't reach database"
+      dbIssue = { tone: "error", state: dbLabel }
+      break
+    case "not_saving":
+      dbLabel = "Not saving results"
+      dbIssue = { tone: "warn", state: dbLabel }
+      break
+    case "query_failed":
+      dbLabel = "Database check failed"
+      dbIssue = { tone: "warn", state: dbLabel }
+      break
+  }
+
   const sRows: Row[] = [
+    { label: "Search database", value: dbLabel },
     { label: "Port", value: "7443", title: "Find Anything search channel (WSS)" },
     { label: "Queries", value: `${fmtInt(srch.queriesServed)} text · ${fmtInt(srch.imageQueriesServed)} image` },
   ]
@@ -839,25 +951,28 @@ export function deriveServices(
   } else if (emb.retroactiveProcessing) {
     sRows.push({ label: "Retroactive backfill", value: "Idle" })
   }
+  const channelState: Pick<ServiceView, "tone" | "state"> = srch.connected
+    ? { tone: "ok", state: "Online" }
+    : srch.lastError
+      ? { tone: "error", state: "Error" }
+      : { tone: "warn", state: "Waiting" }
+  // A search channel error outranks a database warning.
+  const dbShown = dbIssue?.tone === "error" || channelState.tone !== "error" ? dbIssue : undefined
+  const dbError = dbShown && embOn ? errorText(searchDb?.message) : undefined
   const search: ServiceView = {
     id: "search",
     title: "Find Anything",
     port: ":7443",
-    ...(!embOn
-      ? { tone: "off" as const, state: "Disabled" }
-      : srch.connected
-        ? { tone: "ok" as const, state: "Online" }
-        : srch.lastError
-          ? { tone: "error" as const, state: "Error" }
-          : { tone: "warn" as const, state: "Waiting" }),
+    ...(embOn ? dbShown ?? channelState : { tone: "off", state: "Disabled" }),
     headline: embOn ? str(emb.backend || "clip").toUpperCase() : undefined,
     headlineSub: embOn ? exec : undefined,
     chips: embOn ? sChips : [],
     rows: embOn ? sRows : [],
     progress: embOn ? progress : undefined,
     disabledHint: embOn ? undefined : "embeddings.enabled: true",
-    error: errorText(srch.lastError),
-    raw: { ...emb, search: srch },
+    error: dbError ?? errorText(srch.lastError),
+    errorLabel: dbError ? "Search database" : undefined,
+    raw: { ...emb, search: srch, searchDb },
   }
 
   // Face recognition
@@ -919,13 +1034,17 @@ export function deriveServices(
   const [detShort, detFull] = shortModel(lpr.detector)
   const [ocrShort, ocrFull] = shortModel(lpr.ocr)
   const platesRead = num(lpr.platesRecognized, num(lpr.aiKeyPlates))
+  const lprOffInProtect =
+    Boolean(lpr.enabled) && ctrlEnabled && lpr.nativeProtect === true && ctrl.protectAiSettings?.lpr === false
   const plates: ServiceView = {
     id: "lpr",
     title: "License plates",
     ...(!lpr.enabled
       ? { tone: "off" as const, state: "Off" }
       : lpr.ready
-        ? { tone: "ok" as const, state: "Ready" }
+        ? lprOffInProtect
+          ? { tone: "warn" as const, state: "Off in Protect" }
+          : { tone: "ok" as const, state: "Ready" }
         : lpr.lastError
           ? { tone: "error" as const, state: "Error" }
           : { tone: "warn" as const, state: "Loading" }),
@@ -945,6 +1064,12 @@ export function deriveServices(
         ]
       : [],
     disabledHint: lpr.enabled ? undefined : "lpr.enabled: true",
+    ...(lpr.ready && lprOffInProtect
+      ? {
+          noticeLabel: "Disabled in UniFi Protect",
+          notice: "Protect reports License Plate Recognition off for the AI Key, so plates Keystone reads won't appear in Protect. On G4/G5 cameras, enable Legacy Camera Enhancement → License Plate Recognition. On Protect 7.4, also turn on All Motion for at least one camera under Legacy Camera Enhancement.",
+        }
+      : {}),
     error: errorText(lpr.lastError),
     raw: status.lpr ?? {},
   }
@@ -1018,6 +1143,7 @@ export function deriveServices(
 /** Which ONNX session labels (by prefix) belong to each service. */
 export const SERVICE_MODELS: Partial<Record<ServiceId, string[]>> = {
   aiport: ["aiport:"],
+  vision: ["vlm:"],
   search: ["clip:"],
   faces: ["face:"],
   lpr: ["lpr"],
@@ -1124,6 +1250,7 @@ export interface CameraView {
   resolution: string
   fps: number
   state: "live" | "partial" | "idle"
+  relayWarning: string | null
   channels: { name: string; connected: boolean; bytes: number; stream: string }[]
   bytes: number
   hwaccelLabel: string | null
@@ -1189,6 +1316,9 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
         resolution: width && height ? `${width}×${height}` : "—",
         fps: num(cam.fps),
         state: live === channels.length ? "live" : live > 0 ? "partial" : "idle",
+        relayWarning: cam.avcIncompatible
+          ? errorText(cam.relayError) ?? "Set the camera's main stream encoding to H.264 for High live view and recording."
+          : null,
         channels,
         bytes: num(cam.bytesSent, channels.reduce((a, c) => a + c.bytes, 0)),
         hwaccelLabel: decodeLabel(cam),

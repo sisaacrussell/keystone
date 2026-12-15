@@ -8,6 +8,7 @@ import socket
 import sys
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -208,7 +209,7 @@ def _event_of(job: _QueuedJob) -> str:
 def test_retroactive_defaults_stay_opt_in(tmp_path: Path):
     cfg = Config(state_dir=tmp_path / "s")
     assert cfg.embeddings.retroactive_processing is False
-    assert cfg.embeddings.retroactive_max_queued == 32
+    assert cfg.embeddings.retroactive_max_queued == 50
     assert cfg.embeddings.retroactive_batch_delay_ms == 0
     assert cfg.embeddings.retroactive_max_queued < cfg.max_queue_size
 
@@ -281,7 +282,8 @@ async def test_full_retro_queue_never_rejects_live_jobs(tmp_path: Path):
     cfg.max_queue_size = 6
     worker = _worker(cfg)
 
-    for i in range(4):
+    # Hard queue capacity always absorbs at least one full idle Protect batch (50).
+    for i in range(PROTECT_RETRO_BUDGET_PER_PROCESSOR):
         assert (await worker.submit(_retro_envelope(f"r{i}")))["operation"] == "indexImages"
     with pytest.raises(RuntimeError, match="Retroactive queue is full"):
         await worker.submit(_retro_envelope("r-overflow"))
@@ -295,8 +297,8 @@ async def test_full_retro_queue_never_rejects_live_jobs(tmp_path: Path):
     assert ops == ["recognizeKeyFrames", "describeImage", "on_demand"]
     st = worker.status()
     assert st["liveQueued"] == 3
-    assert st["retroactiveQueued"] == 4
-    assert st["queued"] == 7
+    assert st["retroactiveQueued"] == PROTECT_RETRO_BUDGET_PER_PROCESSOR
+    assert st["queued"] == PROTECT_RETRO_BUDGET_PER_PROCESSOR + 3
     assert st["retroactiveCapacity"] == 4
 
     # A retroactive overflow never steals live capacity and vice versa.
@@ -304,7 +306,7 @@ async def test_full_retro_queue_never_rejects_live_jobs(tmp_path: Path):
         await worker.submit(_live_video(f"v-extra{i}"))
     with pytest.raises(RuntimeError, match="Worker queue is full"):
         await worker.submit(_live_video("v-overflow"))
-    assert worker.status()["retroactiveQueued"] == 4
+    assert worker.status()["retroactiveQueued"] == PROTECT_RETRO_BUDGET_PER_PROCESSOR
 
 
 async def test_live_jobs_always_run_before_queued_retro_jobs(tmp_path: Path):
@@ -428,7 +430,7 @@ async def test_invalid_retroactive_thumbnail_limit_releases_backfill_slot(tmp_pa
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_batch_delay_paces_retro_jobs_without_blocking_live(tmp_path: Path):
+async def test_batch_delay_paces_retro_jobs_without_blocking_live(tmp_path: Path, advance_clock):
     cfg = _config(tmp_path, retroactive_batch_delay_ms=200)
     worker = _worker(cfg)
     ran: list[str] = []
@@ -441,13 +443,14 @@ async def test_batch_delay_paces_retro_jobs_without_blocking_live(tmp_path: Path
     try:
         await worker.submit(_retro_envelope("r0"))
         await worker.submit(_retro_envelope("r1"))
-        await asyncio.sleep(0.05)
+        await advance_clock(0)  # let the first job enter its 200 ms pacing delay
+        await advance_clock(0.19)
         assert ran == ["indexImages:r0"]  # r1 waits for the pacing delay
         assert worker.status()["active"] == 0  # pausing is not reported as active work
         await worker.submit(_live_video("v1"))
-        await asyncio.sleep(0.02)
+        await advance_clock(0)
         assert ran[-1] == "recognizeKeyFrames:v1"  # live work is not delayed
-        await asyncio.sleep(0.3)
+        await advance_clock(0.02)
         assert ran[-1] == "indexImages:r1"
     finally:
         for t in tasks:
@@ -470,55 +473,108 @@ def test_task_queue_info_without_retroactive_reports_true_backlog():
 
 
 @pytest.mark.parametrize(
-    ("counts", "expected_budget"),
+    ("counts", "expected_task_num"),
     [
-        # Idle: Protect may send exactly the free retroactive slots.
-        ({"queued": 0, "active": 0, "retroactiveCapacity": 32, "retroactiveQueued": 0}, 32),
-        ({"queued": 10, "active": 1, "retroactiveCapacity": 32, "retroactiveQueued": 10}, 22),
-        # Retroactive queue full: zero budget -> Protect waits 10s.
-        ({"queued": 32, "active": 1, "retroactiveCapacity": 32, "retroactiveQueued": 32}, 0),
-        # Live jobs waiting: pause the backfill entirely.
-        (
-            {"queued": 1, "active": 2, "liveQueued": 1, "retroactiveCapacity": 32,
-             "retroactiveQueued": 0},
+        pytest.param({"retroactiveCapacity": 50}, 0, id="idle-default"),
+        pytest.param(
+            {"retroactiveCapacity": 32, "retroactiveQueued": 0, "retroactiveActive": 0, "liveQueued": 0},
             0,
+            id="idle-legacy",
         ),
-        # Capacity above Protect's budget never reports below the real backlog.
-        ({"queued": 0, "active": 0, "retroactiveCapacity": 80, "retroactiveQueued": 0}, 50),
+        pytest.param(
+            {"active": 1, "retroactiveCapacity": 32, "liveQueued": 0},
+            1,
+            id="live-active-only",
+        ),
+        pytest.param(
+            {"active": 1, "retroactiveActive": 1, "retroactiveCapacity": 32},
+            18,
+            id="retro-active-only",
+        ),
+        pytest.param(
+            {"queued": 10, "active": 1, "retroactiveCapacity": 32, "retroactiveQueued": 10},
+            28,
+            id="retro-queued",
+        ),
+        pytest.param(
+            {"queued": 32, "active": 1, "retroactiveCapacity": 32, "retroactiveQueued": 32},
+            50,
+            id="retro-full-legacy",
+        ),
+        pytest.param(
+            {"queued": 50, "active": 1, "retroactiveCapacity": 50, "retroactiveQueued": 50},
+            51,
+            id="retro-full-default-with-active",
+        ),
+        pytest.param(
+            {"queued": 1, "active": 2, "liveQueued": 1, "retroactiveCapacity": 32},
+            50,
+            id="live-queued",
+        ),
     ],
 )
-def test_task_queue_info_paces_protect_to_free_retro_slots(counts, expected_budget):
+def test_task_queue_info_paces_protect_to_free_retro_slots(counts, expected_task_num):
     out = build_task_queue_info(counts, retroactive_enabled=True)
-    budget = max(0, PROTECT_RETRO_BUDGET_PER_PROCESSOR - out["UI_TASK_NUM"])
-    assert budget == expected_budget
-    assert out["UI_AUTO_RAM"] == counts["queued"] + counts["active"]
-    assert out["UI_TASK_NUM"] >= out["UI_AUTO_RAM"]
+    assert out["UI_TASK_NUM"] == expected_task_num
+    assert out["UI_AUTO_RAM"] == counts.get("queued", 0) + counts.get("active", 0)
 
 
 async def test_get_task_queue_info_tracks_worker_queue(tmp_path: Path):
+    cfg = _config(tmp_path)
+    worker = _worker(cfg)
+    ctrl = _control(cfg, worker)
+
+    info = await ctrl._dispatch_command("getTaskQueueInfo", {})
+    assert info["UI_TASK_NUM"] == info["UI_AUTO_RAM"] == 0
+
+    # Simulate Protect's batch: it dispatches exactly the budget it computed.
+    for i in range(PROTECT_RETRO_BUDGET_PER_PROCESSOR - info["UI_TASK_NUM"]):
+        reply = await ctrl._dispatch_command("recognizeKeyFrames", _retro_envelope(f"r{i}")["payload"])
+        assert reply == {"status": "queued", "operation": "indexImages"}
+    info = await ctrl._dispatch_command("getTaskQueueInfo", {})
+    assert worker.status()["retroactiveQueued"] == 50
+    assert info["UI_TASK_NUM"] == info["UI_AUTO_RAM"] == 50
+
+    # Live work still admitted, and reported honestly in UI_AUTO_RAM.
+    reply = await ctrl._dispatch_command("recognizeKeyFrames", _live_video("v1")["payload"])
+    assert reply == {"status": "queued", "operation": "recognizeKeyFrames"}
+    info = await ctrl._dispatch_command("getTaskQueueInfo", {})
+    assert info["UI_TASK_NUM"] == info["UI_AUTO_RAM"] == 51
+
+    cfg.embeddings.retroactive_processing = False
+    info = await ctrl._dispatch_command("getTaskQueueInfo", {})
+    assert info["UI_TASK_NUM"] == info["UI_AUTO_RAM"] == 51
+
+
+async def test_get_task_queue_info_tracks_legacy_retroactive_queue(tmp_path: Path):
     cfg = _config(tmp_path, retroactive_max_queued=32)
     worker = _worker(cfg)
     ctrl = _control(cfg, worker)
 
     info = await ctrl._dispatch_command("getTaskQueueInfo", {})
-    assert info["UI_AUTO_RAM"] == 0
-    assert PROTECT_RETRO_BUDGET_PER_PROCESSOR - info["UI_TASK_NUM"] == 32
+    assert worker.status()["retroactiveCapacity"] == 32
+    assert info["UI_TASK_NUM"] == info["UI_AUTO_RAM"] == 0
 
-    # Simulate Protect's batch: it dispatches exactly the budget it computed.
-    for i in range(PROTECT_RETRO_BUDGET_PER_PROCESSOR - info["UI_TASK_NUM"]):
+    for i in range(10):
         await ctrl._dispatch_command("recognizeKeyFrames", _retro_envelope(f"r{i}")["payload"])
     info = await ctrl._dispatch_command("getTaskQueueInfo", {})
-    assert info["UI_AUTO_RAM"] == 32
-    assert info["UI_TASK_NUM"] >= PROTECT_RETRO_BUDGET_PER_PROCESSOR  # Protect waits 10s
+    assert info["UI_AUTO_RAM"] == 10
+    assert PROTECT_RETRO_BUDGET_PER_PROCESSOR - info["UI_TASK_NUM"] == 22
 
-    # Live work still admitted, and reported honestly in UI_AUTO_RAM.
-    await ctrl._dispatch_command("recognizeKeyFrames", _live_video("v1")["payload"])
-    info = await ctrl._dispatch_command("getTaskQueueInfo", {})
-    assert info["UI_AUTO_RAM"] == 33
-
-    cfg.embeddings.retroactive_processing = False
-    info = await ctrl._dispatch_command("getTaskQueueInfo", {})
-    assert info["UI_TASK_NUM"] == info["UI_AUTO_RAM"] == 33
+    # Even with a legacy 32-slot config, a full 50-job Protect idle burst is accepted without
+    # rejection and pauses subsequent polls until the queue drains below 32.
+    worker2 = _worker(cfg)
+    ctrl2 = _control(cfg, worker2)
+    idle_info = await ctrl2._dispatch_command("getTaskQueueInfo", {})
+    assert idle_info["UI_TASK_NUM"] == 0
+    for i in range(PROTECT_RETRO_BUDGET_PER_PROCESSOR - idle_info["UI_TASK_NUM"]):
+        reply = await ctrl2._dispatch_command(
+            "recognizeKeyFrames", _retro_envelope(f"burst-{i}")["payload"]
+        )
+        assert reply == {"status": "queued", "operation": "indexImages"}
+    full_info = await ctrl2._dispatch_command("getTaskQueueInfo", {})
+    assert worker2.status()["retroactiveQueued"] == PROTECT_RETRO_BUDGET_PER_PROCESSOR
+    assert full_info["UI_TASK_NUM"] >= PROTECT_RETRO_BUDGET_PER_PROCESSOR
 
 
 # ---------------------------------------------------------------------------
@@ -598,8 +654,11 @@ async def test_index_images_prefers_req_url_and_skips_bad_thumbnails(tmp_path: P
         {"objectType": "person", "trackerId": 18},  # no image reference at all
         "not-a-dict",
     ]
+    deliveries: list[float] = []
+    worker.on_indexed_delivery = deliveries.append
     await worker._run_index_images(_job(images))
 
+    assert len(deliveries) == 1
     assert all("evil.example" not in u for u in fetched)
     assert fetched[0].endswith("/internal/aiprocessors/image/crop-a")
     assert not any("ignored-when-reqUrl-present" in u for u in fetched)
@@ -697,6 +756,8 @@ async def test_retroactive_batches_progress_under_sustained_live_detection(tmp_p
 
 async def test_index_images_empty_or_all_pruned_still_posts_success(tmp_path: Path):
     worker, fetched, posted = _index_env(tmp_path, {})
+    deliveries: list[float] = []
+    worker.on_indexed_delivery = deliveries.append
     await worker._run_index_images(_job([], event="empty"))
     await worker._run_index_images(
         _job([{"imageId": "gone", "trackerId": 1, "objectType": "person"}], event="pruned")
@@ -705,6 +766,7 @@ async def test_index_images_empty_or_all_pruned_still_posts_success(tmp_path: Pa
     job.payload.pop("images")
     await worker._run_index_images(job)
 
+    assert not deliveries
     assert [p["eventId"] for _u, p in posted] == ["empty", "pruned", "no-images-key"]
     for _u, payload in posted:
         assert payload["status"] == "success"
@@ -775,6 +837,12 @@ def test_protect_attribute_flattening():
 class _FakeVisionSession:
     def __init__(self) -> None:
         self.batches: list[tuple[int, ...]] = []
+
+    def get_inputs(self):
+        return [SimpleNamespace(name="pixel_values", shape=["batch", 3, 224, 224])]
+
+    def get_outputs(self):
+        return [SimpleNamespace(name="image_embeds")]
 
     def run(self, outputs, inputs):
         batch = inputs["pixel_values"]

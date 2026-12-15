@@ -70,7 +70,10 @@ export function fmtShortDateTime(ts: unknown): string {
 export function fmtRelative(ts: unknown, now: number): string {
   const v = num(ts)
   if (v <= 0) return "—"
-  const s = Math.round((now - v) / 1000)
+  return fmtAge(Math.round((now - v) / 1000))
+}
+
+export function fmtAge(s: number): string {
   if (s < 5) return "now"
   if (s < 60) return `${s}s ago`
   const m = Math.floor(s / 60)

@@ -232,8 +232,6 @@ host all unifi-protect all reject"""),
     }
 
     sql(files("keystone").joinpath("data/init-protect-db.sql").read_text())
-    # The bootstrap creates the role and grant. An existing role may still lack CREATEROLE.
-    sql("ALTER ROLE keystone CREATEROLE;")
 
     previous = {path: path.read_bytes() if path.exists() else None for path in updates}
     try:

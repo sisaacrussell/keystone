@@ -28,6 +28,8 @@ from aiohttp.typedefs import Handler
 
 from .auth import normalize_ip
 from .brand import APP_NAME
+from .event_clips import EventClips
+from .frame_cache import EventFrameCache
 from .history import HistoryStore
 from .history_query import HistoryQuery, query_history
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
@@ -242,6 +244,8 @@ def create_status_app(
     activity_provider: Callable[[], list[dict[str, Any]]] | None = None,
     *,
     history: HistoryStore | None = None,
+    frame_cache: EventFrameCache | None = None,
+    event_clips: EventClips | None = None,
     allowed_clients: Iterable[str] = (),
 ) -> web.Application:
     networks = [parse_peer_network(entry) for entry in allowed_clients]
@@ -316,6 +320,31 @@ def create_status_app(
     async def api_events(_request: web.Request) -> web.Response:
         return web.json_response({"events": await _get_events()})
 
+    def event_frames_response(event_id: str) -> web.Response:
+        frames = frame_cache.get(event_id) if frame_cache is not None else ()
+        headers = {"Cache-Control": "no-store"}
+        if not frames:
+            return web.json_response({"error": "Event frames not found"}, status=404, headers=headers)
+        first_ms = frames[0][0]
+        return web.json_response(
+            {
+                "eventId": event_id,
+                "frames": [
+                    {
+                        "timestampMs": ts,
+                        "offsetMs": ts - first_ms,
+                        "contentType": "image/jpeg",
+                        "dataUrl": "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii"),
+                    }
+                    for ts, data in frames
+                ],
+            },
+            headers=headers,
+        )
+
+    async def api_event_frames(request: web.Request) -> web.Response:
+        return await asyncio.to_thread(event_frames_response, request.match_info["event_id"])
+
     async def api_activity(_request: web.Request) -> web.Response:
         return web.json_response({"activity": await _get_activity()})
 
@@ -347,6 +376,9 @@ def create_status_app(
     app.router.add_get("/", index)
     app.router.add_get("/api/status", api_status)
     app.router.add_get("/api/events", api_events)
+    app.router.add_get("/api/events/{event_id:[^/]*}/frames", api_event_frames)
+    if event_clips is not None:
+        app.router.add_get("/api/events/{event_id}/clip.mp4", event_clips.serve, allow_head=False)
     app.router.add_get("/api/activity", api_activity)
     if history is not None:
         app.router.add_get("/api/history", api_history)

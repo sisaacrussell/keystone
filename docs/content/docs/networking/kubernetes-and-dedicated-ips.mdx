@@ -1,0 +1,58 @@
+---
+title: Kubernetes and dedicated IPs
+description: Run Keystone on its own LAN IP with Docker macvlan, Multus or a Kubernetes LoadBalancer, and keep adoption, search and discovery working.
+---
+
+The standard installs use host networking, so Keystone shares the host's IP and Protect reaches it on the exact ports it expects. When that doesn't fit, give Keystone a dedicated IP instead:
+
+- a shared Docker host (OMV, TrueNAS, Synology, Portainer) where other services already use Keystone's ports;
+- Kubernetes, with Multus or a `LoadBalancer` Service;
+- any setup where Keystone's container network is not Protect's LAN.
+
+The all-in-one image, `ghcr.io/seearms/keystone-aio`, bundles Keystone and its PostgreSQL search database, so one container (or one Pod) answers on every port Protect needs. It can also [use an existing PostgreSQL server](/docs/networking/external-postgresql/) while keeping Find Anything on the same IP as Keystone.
+
+## Shared Docker hosts [#shared-hosts]
+
+Host networking can collide with existing services on ports `443`, `5432`, `8080` or `10001/udp`. Run the all-in-one image (`ghcr.io/seearms/keystone-aio`) on its own LAN IP with Docker `macvlan`, set `KEYSTONE_CONTROLLER_HOST` to Protect's IP, and mount persistent storage at `/data`. The [Docker Compose page](/docs/install/docker/#shared-docker-hosts) covers the host-specific details, including [TrueNAS SCALE](/docs/install/docker/#truenas-scale).
+
+<Callout title="macvlan and the Docker host">
+Linux `macvlan` containers cannot talk directly to the Docker host's own IP without a macvlan shim. Keep that in mind if a service Keystone uses, such as a vision server, runs on the same host.
+</Callout>
+
+## Networking requirements [#requirements]
+
+These apply to Kubernetes, macvlan and LoadBalancer setups alike.
+
+### Use one IP for adoption and search [#one-ip]
+
+Protect expects TCP `8080` (AI Key), `5432` (PostgreSQL) and `443` (when the AI Port is enabled) on the same IP. Ways to get there:
+
+- Give `ghcr.io/seearms/keystone-aio` a dedicated LAN IP with Docker `macvlan` or a Multus network attachment.
+- On Kubernetes, expose one Pod through a `LoadBalancer` Service. The Pod can run the all-in-one image, or separate Keystone and PostgreSQL containers.
+
+With MetalLB or Cilium BGP, set `externalTrafficPolicy: Local` so PostgreSQL sees Protect's real source IP. PostgreSQL only accepts Protect's connections from the controller's address (and any [trusted peers](/docs/networking/ports-and-vlans/#console-as-router)), so a rewritten source IP breaks Find Anything.
+
+### Advertise the IP Protect can reach [#advertise-ip]
+
+Without `hostNetwork: true`, set `device.advertise_ip` (`KEYSTONE_DEVICE_ADVERTISE_IP`) to the external IP, such as the LoadBalancer IP or the dedicated LAN IP. This keeps Keystone from advertising an internal pod IP.
+
+```yaml title="config.yaml"
+device:
+  advertise_ip: 192.0.2.50  # the LoadBalancer or dedicated LAN IP
+```
+
+When `device.advertise_ip` is blank, Keystone advertises the local IPv4 address it uses to reach `controller.host`, which inside a Pod or behind NAT is the internal address. The AI Port advertises the same IP unless you set `aiport.advertise_ip`.
+
+### Give discovery a path to the LAN [#discovery]
+
+UDP `10001` broadcast discovery needs Layer 2 reachability to Protect. For automatic discovery, use `hostNetwork`, Multus, or Docker `macvlan` on Protect's LAN.
+
+If you only have routed access, use one of the [cross-VLAN adoption](/docs/networking/ports-and-vlans/#adopting-across-vlans) options (a UDP `10001` relay or `keystone announce`) and allow the connections in the [ports table](/docs/networking/ports-and-vlans/#ports).
+
+## When the source IP is rewritten [#nat]
+
+If your LoadBalancer or container network rewrites the source IP and preserving it is unavailable, follow the [Docker NAT guidance](/docs/install/docker/#nat) for `KEYSTONE_CONTROLLER_TRUSTED_PEERS` and `KEYSTONE_DEVICE_ADVERTISE_IP`.
+
+## Extra AI Ports on their own IPs [#extra-ai-ports]
+
+Each additional AI Port also needs its own `:443` and its own discovery. To run more AI Ports, each on a dedicated LAN IP, see [multiple AI Ports](/docs/features/third-party-cameras/#multiple-ai-ports).

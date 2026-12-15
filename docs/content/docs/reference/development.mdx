@@ -1,0 +1,160 @@
+---
+title: Development and acknowledgments
+description: Set up a Keystone checkout, run the checks, build the dashboard, edit these docs, and see Keystone's license and the models it builds on.
+icon: Code2
+---
+
+Keystone is open source under the Apache License 2.0, and contributions are welcome. This page covers working on the code, the status dashboard and these docs, followed by the license and model acknowledgments.
+
+## Contributing [#contributing]
+
+The [contributor guide](https://github.com/seeARMS/keystone/blob/main/CONTRIBUTING.md) explains how to set up a checkout, run the checks and open a pull request. In short:
+
+- **Small fixes and documentation improvements** are welcome as pull requests. For a new feature, option, installer, hardware backend or architecture change, open an issue first and wait until a maintainer agrees on the approach before you write the code.
+- **Questions and ideas** go in [Q&A](https://github.com/seeARMS/keystone/discussions/categories/q-a) and [Ideas](https://github.com/seeARMS/keystone/discussions/categories/ideas). [Open an issue](https://github.com/seeARMS/keystone/issues/new/choose) for a bug or a specific feature proposal. Report vulnerabilities through the [security policy](https://github.com/seeARMS/keystone/blob/main/SECURITY.md).
+- **Issue labels:** new issues carry `needs-triage` until a maintainer looks at them. `accepted` means the change is wanted and pull requests are welcome; comment on the issue before you start so two people don't build the same thing.
+- **Pull requests** target `main`, link the issue if there is one, and describe how you checked the change. For platform-specific work, say which hardware or install method you tried.
+- **Examples, logs and screenshots** use documentation addresses such as `192.0.2.10`, with credentials, private network details and identifying camera data removed.
+
+### Set up a checkout [#checkout]
+
+Fork the repository, clone your fork, and create a branch from the current `main`. From the repository root, use Python 3.12 or 3.13, and make sure `ffmpeg` is on your `PATH`. Then install the development dependencies and run the checks:
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[dev]"
+ruff check src tests packages/keystone-perception
+pytest -q
+```
+
+### Perception package [#perception-package]
+
+Single-event perception (frame preparation, detail close-ups, reflection rejection, vision model prompts and grounding, wildlife and vehicle taxonomies) lives in `packages/keystone-perception/`, a separate Apache-2.0 Python package named `keystone-perception`. It contains no UniFi Protect code: Keystone's Protect handling, face recognition and ONNX models stay in `src/keystone/` and plug in through the package's adapters. Keystone's own install bundles the package, so `pip install -e ".[dev]"` covers both and `pytest -q` runs both test suites.
+
+To work on the package alone, without ONNX Runtime (its core needs only Pillow, NumPy and aiohttp):
+
+```sh
+cd packages/keystone-perception
+python -m pip install -e ".[dev]"   # add the onnx extra for the ONNX adapters: ".[dev,onnx]"
+ruff check .
+pytest -q
+```
+
+### Perception server [#perception-server]
+
+The package also runs as a stateless HTTP server for hosts that call it over the network. `POST /v1/analyze` takes a perception request (frames as `image_base64` or `media_url`) and returns the same JSON as the webhook [`perception` field](/docs/features/dashboard-and-integrations/). `GET /healthz` reports the engine version, the vision model and the detectors and embedders the server can use.
+
+```sh
+# No ONNX: frame differencing or Workers AI DETR, with a hosted vision model
+PERCEPTION_VLM_PROVIDER=workers-ai CLOUDFLARE_ACCOUNT_ID=<account> CLOUDFLARE_API_TOKEN=<token> \
+  python -m keystone_perception.server --host 127.0.0.1 --port 8799
+
+# Also local YOLOX and CLIP: run it from a Keystone install, which provides the model loaders
+PERCEPTION_MODEL_DIR=/path/to/models python -m keystone_perception.server --port 8799
+```
+
+| Variable | Purpose |
+| --- | --- |
+| `PERCEPTION_VLM_PROVIDER` | `workers-ai`, `gemini`, `openai`, `openai-compatible`, `ollama` (default) or `anthropic` |
+| `PERCEPTION_VLM_MODEL` | The vision model. Defaults to Gemma 4 on Workers AI, Gemini 2.5 Flash-Lite and `qwen3.5:9b` on Ollama |
+| `PERCEPTION_VLM_BASE_URL`, `PERCEPTION_VLM_API_KEY` | Endpoint and key. The key falls back to `OPENAI_API_KEY`, `GEMINI_API_KEY` or `ANTHROPIC_API_KEY` |
+| `PERCEPTION_CF_ACCOUNT_ID`, `PERCEPTION_CF_API_TOKEN` | Workers AI credentials (or `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`) |
+| `PERCEPTION_DETR_BASE_URL`, `PERCEPTION_EMBED_BASE_URL` | Optional proxies for Workers AI detection and embedding calls |
+| `PERCEPTION_EMBED_MODEL` | A Workers AI multimodal embedding model, for the `workers_ai` embedder |
+| `PERCEPTION_MODEL_DIR` | Where the `yolox` detector and `clip` embedder download their weights |
+| `PERCEPTION_CACHE_DIR` | Optional writable directory for normalized wildlife prompts and optimized ONNX graphs. Use a trusted volume local to the host. Unavailable caches fall back to normal inference. |
+| `PERCEPTION_PRELOAD` | Comma-separated adapters to warm in the background at startup, for example `yolox,clip` or `yolox,workers_ai`. Empty by default. |
+| `PERCEPTION_WILDLIFE_MIN_SCORE` | Minimum cosine score (default `0.25`) |
+| `PERCEPTION_WILDLIFE_MIN_BG_MARGIN` | Minimum lead over background prompts (default `0.04`) |
+| `PERCEPTION_WILDLIFE_MIN_SPECIES_MARGIN` | Minimum lead over the next species (default `0.02`) |
+
+The CLI accepts `--cache-dir` and `--preload`. For Workers AI, set `PERCEPTION_EMBED_MODEL=@cf/google/embeddinggemma-2` to embed text and JPEG crops in the same space. With `PERCEPTION_VLM_PROVIDER=workers-ai`, the embedder reuses `PERCEPTION_VLM_BASE_URL` unless you specify `PERCEPTION_EMBED_BASE_URL`.
+
+`POST /v1/warm` waits for a detector's first inference and the embedder's wildlife prompts. A cold detector uses a synthetic 64×64 JPEG. Cloud adapters can incur usage charges. Omit the body or send `{}` to use the preload list, or all configured adapters except `none` and `motion_diff` if that list is empty. Specify either array to warm only the names you supply.
+
+```json
+{"detectors":["yolox"],"embedders":["clip"]}
+```
+
+A successful response includes elapsed milliseconds per adapter and the configured cache path (null when unset).
+
+```json
+{"ok":true,"warmed_detectors":["yolox"],"warmed_embedders":["clip"],"cache_dir":null,"timings_ms":{"yolox":82,"clip":51}}
+```
+
+`GET /healthz` lists completed warm-ups under `preloaded.detectors` and `preloaded.embedders`. Startup can serve requests while the lists are still empty. Invalid selections return HTTP 400 and failed warm-ups return HTTP 502.
+
+Animal boxes retain `label: "animal"` and may include a COCO `subclass`. A score of at least 0.45 can corroborate a matching visual identification. A dog box alone cannot identify a dog since the detector can also use that label for wild canids.
+
+Each request picks its `mode` (`live_fast` for one still, `full`, or `vehicle_delta` to compare the first and last frames), `options.detector` (`none`, `motion_diff`, `workers_ai_detr`, `yolox`) and `options.embedder` (`none`, `workers_ai`, `clip`). `options.redact_pii` keeps plates and phone numbers out of the caption, headline and tags. `options.language` (for example `fr`) and `options.frame_layout` (`separate`, `strip`, `hybrid`) apply to that request only. A `full` request sends at most three frames, spread from the first to the last. `docker/Dockerfile.perception` builds the server image without ONNX Runtime; pass `--build-arg WITH_ONNX=1` to include it with the YOLOX and CLIP loaders.
+
+To run Keystone against your own Protect controller, follow the [manual Python install](/docs/install/manual-python/) to create a local configuration, pin the controller certificate and start the service.
+
+## Status dashboard [#dashboard]
+
+The status dashboard (`:8088`) is a React + [shadcn/ui](https://ui.shadcn.com) app in `web/`, built with Vite, Tailwind CSS v4 and TypeScript.
+
+- It compiles to a single self-contained HTML file, `src/keystone/ui/index.html`. That file is committed, so `pip install` and Docker builds don't need Node.
+- Keystone embeds a status snapshot in the page and polls for updates while the dashboard is live.
+- Activity history is stored in `<state_dir>/activity.sqlite3` (30 days; only the 20 most recent entries can retain thumbnail images). See [Activity history](/docs/features/dashboard-and-integrations/#activity-history) for how it behaves.
+
+### Build and test the dashboard [#dashboard-build]
+
+Use Node.js 24:
+
+```bash
+cd web
+npm ci
+KEYSTONE_URL=http://<keystone-host>:8088 npm run dev   # hot reload, proxies /api to a running Keystone
+npm test                                               # derivation/formatting tests (vitest)
+npm run build                                          # rewrites src/keystone/ui/index.html; commit it
+```
+
+Before opening a pull request that touches `web/`, run the full set of checks and include the rebuilt `src/keystone/ui/index.html`, so installed copies of Keystone serve your changes:
+
+```bash
+npm run typecheck && npm run lint && npm test && npm run build
+```
+
+CI fails if the committed bundle doesn't match a fresh build.
+
+### Refresh the screenshots [#screenshots]
+
+The dashboard screenshots live in `docs/images/`: `dashboard.png` (dark) and `dashboard-light.png` (light), each a full page captured at 1280px and resized to 1600px wide. To refresh them, render the sanitized demo snapshot and open it in a browser:
+
+```bash
+python scripts/render_demo_dashboard.py -o /tmp/keystone-demo.html --json web/src/test/fixtures/demo.json
+```
+
+## Contributing to these docs [#docs]
+
+These pages live in [`docs/content/docs/`](https://github.com/seeARMS/keystone/tree/main/docs/content/docs) of the [seeARMS/keystone](https://github.com/seeARMS/keystone) repository as MDX files. Every page has an **Edit on GitHub** link that opens its source file for editing.
+
+To preview your changes locally (Node.js 22.12 or later):
+
+```bash
+cd docs && npm ci && npm run dev
+```
+
+Then open [http://localhost:3000/docs/](http://localhost:3000/docs/). Before opening a pull request, run `npm run check` in `docs/`. It runs the typecheck, the static build and the link check.
+
+## License [#license]
+
+Keystone is licensed under the **Apache License 2.0**. See [LICENSE](https://github.com/seeARMS/keystone/blob/main/LICENSE) and [NOTICE](https://github.com/seeARMS/keystone/blob/main/NOTICE).
+
+## Acknowledgments [#acknowledgments]
+
+- Portions of Keystone's Protect UCP4 AI Key control, adoption/management, TLS pinning, worker/CLIP reverification and AI Port adoption code are adapted from [Olli0103/unifi-protect-local-ai](https://github.com/Olli0103/unifi-protect-local-ai) (Apache-2.0) and modified for Keystone; see [NOTICE](https://github.com/seeARMS/keystone/blob/main/NOTICE).
+- **Find Anything** defaults to MIT-licensed OpenAI CLIP ViT-L/14 ONNX weights via [Xenova/clip-vit-large-patch14](https://huggingface.co/Xenova/clip-vit-large-patch14). The optional MIT-licensed LAION-2B OpenCLIP weights use [Immich's ONNX export](https://huggingface.co/immich-app/ViT-L-14__laion2b-s32b-b82k/tree/e5110eda8c77f29d31f35237287eb7fe0b4508a0). Both are pinned to immutable commits and SHA-256 verified on download.
+- **AI Port Smart Audio** uses the MIT-licensed [Silero VAD](https://github.com/snakers4/silero-vad) v6.3 ONNX model (`alrmSpeak`, pinned to commit `63d4a2a`) and Apache-2.0 Google **YAMNet** ONNX via [audiomagic/yamnet-onnx](https://huggingface.co/audiomagic/yamnet-onnx) (all other 8 Protect audio alarms, pinned to commit `f25b741`, AudioSet ontology CC-BY-4.0). Both are SHA-256 verified on download and load.
+- Optional **speech-to-text** uses MIT-licensed [OpenAI Whisper](https://github.com/openai/whisper) ONNX exports from [onnx-community](https://huggingface.co/onnx-community/whisper-base), pinned to immutable commits and SHA-256 verified on download.
+- The default **face models** use [InsightFace](https://github.com/deepinsight/insightface) SCRFD and ArcFace (WebFace600K) ONNX weights, downloaded at runtime and SHA-256 verified. Optional OpenCV Zoo weights are listed under the model acknowledgments in [NOTICE](https://github.com/seeARMS/keystone/blob/main/NOTICE).
+- Optional **Face Image Enhancement** uses Apache-2.0 [GFPGAN v1.4](https://github.com/TencentARC/GFPGAN) ONNX weights via [neurobytemind/GFPGANv1.4.onnx](https://huggingface.co/neurobytemind/GFPGANv1.4.onnx), pinned to an immutable commit and SHA-256 verified on download.
+- Optional **license plate recognition** uses an Apache-2.0 YOLOX plate detector, either [faisalthaheem/open-lpr-models](https://huggingface.co/faisalthaheem/open-lpr-models) `plate_yolox_tiny_640.onnx` (default) or [autolane/yolox-s-alpr](https://huggingface.co/autolane/yolox-s-alpr) `yolox_plates_s.onnx`, plus MIT-licensed [fast-plate-ocr](https://github.com/ankandrew/fast-plate-ocr) `cct_*_v2_global` OCR. Weights are pinned and SHA-256 verified on download and load; see [NOTICE](https://github.com/seeARMS/keystone/blob/main/NOTICE).
+- Optional **ONVIF object detection** uses Apache-2.0 [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) ONNX weights, SHA-256 verified on download.
+- **AI Port package detection** uses Apache-2.0 [D-FINE Small Objects365](https://huggingface.co/ustc-community/dfine_s_obj365) ONNX weights via [onnx-community/dfine_s_obj365-ONNX](https://huggingface.co/onnx-community/dfine_s_obj365-ONNX), pinned to an immutable commit and SHA-256 verified on download and load; see [NOTICE](https://github.com/seeARMS/keystone/blob/main/NOTICE).
+
+<Callout type="warn" title="Face model license">
+The InsightFace SCRFD and ArcFace weights used by default for face recognition are licensed by InsightFace for non-commercial research purposes only.
+</Callout>

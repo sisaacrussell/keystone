@@ -151,7 +151,7 @@ psql -c "CREATE TABLE smoke_vectors (embedding vector(3)); INSERT INTO smoke_vec
 stop
 
 # Emulate an options save and retained adoption state before replacing the container.
-options=$(jq -c '. + {vision_base_url: "http://192.0.2.20:11434", vision_model: "test-model"}' <<<"$options")
+options=$(jq -c '. + {trusted_peers: "198.51.100.1", vision_base_url: "http://192.0.2.20:11434", vision_model: "test-model"}' <<<"$options")
 edit_data "$options" <<'BASH'
 printf '%s\n' "$SMOKE_OPTIONS" >/data/options.json
 printf '\n# Retained local setting\n' >>/data/config.yaml
@@ -172,5 +172,15 @@ jq -e --arg mac "$identity" '
 ' <<<"$status" >/dev/null
 test "$(docker exec "$app" sha256sum /data/state/device.crt)" = "$certificate"
 docker exec "$app" grep -Fxq '# Retained local setting' /data/config.yaml
+test "$(psql -c "SELECT type, address, netmask, auth_method FROM pg_hba_file_rules WHERE type <> 'local' ORDER BY line_number")" = "$(printf '%s\n%s' \
+  'hostssl|192.0.2.10|255.255.255.255|scram-sha-256' \
+  'hostssl|198.51.100.1|255.255.255.255|scram-sha-256')"
+test "$(docker exec "$app" stat -c '%a %U:%G' /run/keystone-ha-env.json)" = '640 root:keystone'
+test "$(docker exec "$app" sh -c 'command -v keystone')" = '/app/ha-bin/keystone'
+doctor_out=$(docker exec "$app" keystone doctor || true)
+grep -Fq 'OK    PostgreSQL can rotate the Protect login (rolled back)' <<<"$doctor_out"
+grep -Fq 'Protect 192.0.2.10:7442' <<<"$doctor_out"
+grep -Fq "Dashboard TCP on port $ingress_port" <<<"$doctor_out"
+docker exec -u keystone "$app" keystone reset-adoption --dry-run | grep -Fq 'device-state.json'
 test "$(psql -c 'SELECT embedding::text FROM smoke_vectors')" = '[1,2,3]'
 stop

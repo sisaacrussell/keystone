@@ -32,7 +32,7 @@
 #   KEYSTONE_ACCEL            cpu | intel | openvino (alias for intel) | auto (detect Intel GPU)
 #                             Unset: offer Intel if detected interactively, otherwise use CPU.
 #   KEYSTONE_REF              Git tag or branch for both install.sh and Keystone
-#                             Unset: resolve the newest v* tag using git on the host,
+#                             Unset: use GitHub's latest stable release,
 #                             or let install.sh select the ref when using an override.
 #   KEYSTONE_INSTALL_URL      Override the download URL for scripts/install.sh
 #   KEYSTONE_INSTALL_SCRIPT   Local path to scripts/install.sh, preferred over the URL
@@ -112,17 +112,26 @@ else
   install_url=${KEYSTONE_INSTALL_URL:-}
   if [ -z "$install_url" ]; then
     if [ -z "$install_ref" ]; then
-      command -v git >/dev/null || die "Git is required to look up Keystone release tags. Install git or set KEYSTONE_REF."
-      # Match the version ordering in install.sh, but require a successful lookup and a tag.
-      install_ref=$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs https://github.com/seeARMS/keystone.git 'v*' |
-        sed 's|.*refs/tags/||' | sort -V | tail -n1) ||
-        die "Could not look up Keystone release tags. Check GitHub connectivity or set KEYSTONE_REF."
-      [ -n "$install_ref" ] || die "No Keystone release tags matched v*. Set KEYSTONE_REF to a tag or branch."
+      # Read GitHub's latest-release redirect without following it or using the REST API.
+      release_url=$(curl -qfsSI --connect-timeout 10 --max-time 30 -o /dev/null -w '%{redirect_url}' \
+        https://github.com/seeARMS/keystone/releases/latest) ||
+        die "Could not look up the latest Keystone release. Check connectivity to github.com or rerun with KEYSTONE_REF=vX.Y.Z using a known release tag."
+      version_part='(0|[1-9][0-9]*)'
+      if [[ "$release_url" =~ ^https://github\.com/seeARMS/keystone/releases/tag/(v$version_part\.$version_part\.$version_part)$ ]]; then
+        install_ref=${BASH_REMATCH[1]}
+      else
+        die "GitHub did not return a Keystone release tag in vX.Y.Z format. Rerun with KEYSTONE_REF=vX.Y.Z using a known release tag."
+      fi
     fi
+    # Reject refs that would change the meaning of the raw download URL.
+    case "/$install_ref/" in
+      *//* | */./* | */../* | *[%?#\\[:space:][:cntrl:]]*)
+        die "KEYSTONE_REF cannot be used in the installer download URL. Set a release tag or pass KEYSTONE_INSTALL_URL explicitly." ;;
+    esac
     install_url="https://raw.githubusercontent.com/seeARMS/keystone/$install_ref/scripts/install.sh"
   fi
   case "$install_url" in http://* | https://*) ;; *) die "KEYSTONE_INSTALL_URL must be an HTTP or HTTPS URL." ;; esac
-  curl -fsSL "$install_url" -o "$installer" || die "Could not download install.sh. Check the selected ref or installer URL."
+  curl -fsSL --globoff -o "$installer" "$install_url" || die "Could not download install.sh. Check the selected ref or installer URL."
 fi
 
 # Verify the downloaded installer supports library mode before sourcing it on the host.
@@ -210,4 +219,4 @@ setup_env=""
 installer=""
 
 pct exec "$ctid" -- env KEYSTONE_SETUP_ENV=/root/.keystone-setup.env bash /root/keystone-install.sh
-echo "To update Keystone later, open the container (pct enter $ctid) and follow the Debian or Ubuntu upgrade instructions in the README."
+echo "To update Keystone later, open the container (pct enter $ctid) and follow https://keystone.armstr.ng/docs/install/proxmox-linux/#debian-ubuntu"

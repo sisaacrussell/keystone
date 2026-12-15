@@ -92,7 +92,7 @@ class _FakeRecognizer:
         self.script: list[FaceEventResult] = []
         self.calls: list[int] = []
 
-    async def analyze_frames(self, frames):
+    async def analyze_frames(self, frames, *, rotations=()):
         self.calls.append(len(frames))
         return self.script.pop(0) if self.script else FaceEventResult(frames_scanned=len(frames))
 
@@ -103,7 +103,7 @@ class _FakeLpr:
     def __init__(self) -> None:
         self.script: list[PlateEventResult] = []
 
-    async def analyze_frames(self, frames):
+    async def analyze_frames(self, frames, **_kw):
         return self.script.pop(0) if self.script else PlateEventResult(frames_scanned=len(frames))
 
 
@@ -123,12 +123,16 @@ class _ScriptedVision:
         hint="",
         summary_only=False,
         people=None,
+        vehicles=None,
         focus_objects=None,
+        detail_regions=None,
+        single_animal=False,
     ):
         self.calls.append(
             {
                 "hint": hint,
                 "people": list(people or []),
+                "vehicles": list(vehicles or []),
                 "focus_objects": list(focus_objects or []),
                 "summary": summary_only,
             }
@@ -1141,8 +1145,9 @@ async def test_lpr_vehicle_identity_propagates_to_matching_vehicle_but_never_to_
     await worker._run_recognize_keyframes(
         _job("cam_front", "ev2", 5_025_000, thumb_meta=[_roi(2, 5_028_000, [300, 200, 300, 250], "vehicle")])
     )
-    assert len(vision.calls[-1]["people"]) == 1
-    assert "Colin's white Tesla Model 3" in vision.calls[-1]["people"][0]
+    assert vision.calls[-1]["people"] == []
+    assert len(vision.calls[-1]["vehicles"]) == 1
+    assert "Colin's white Tesla Model 3" in vision.calls[-1]["vehicles"][0]
     assert notifier.calls[-1]["identities"][0]["kind"] == "vehicle"
     assert notifier.calls[-1]["identities"][0]["source"] == "propagated"
     assert notifier.calls[-1]["identities"][0]["plate"] == "8ABC123"
@@ -1155,6 +1160,7 @@ async def test_lpr_vehicle_identity_propagates_to_matching_vehicle_but_never_to_
         _job("cam_door", "ev3", 5_040_000, thumb_meta=[_roi(3, 5_043_000, [300, 200, 140, 320], "person")])
     )
     assert vision.calls[-1]["people"] == []
+    assert vision.calls[-1]["vehicles"] == []
 
 
 async def test_temporal_cross_camera_context_works_when_clip_is_disabled(tmp_path: Path):
@@ -1514,6 +1520,9 @@ async def test_fresh_plate_read_does_not_extend_inherited_person_expiry(tmp_path
     await worker._run_recognize_keyframes(
         _job("cam_front", "ev_2", 12_050_000, thumb_meta=[_roi(3, 12_053_000, [300, 200, 300, 250], "vehicle")])
     )
+    people = vision.calls[-1]["people"]
+    assert len(people) == 1 and people[0].startswith("Colin (")
+    assert vision.calls[-1]["vehicles"] == ["White Tesla (vehicle identified by license plate 8ABC123)"]
     assert {i["name"] for i in notifier.calls[-1]["identities"]} == {"Colin", "White Tesla"}
 
     # t=110..116s Garage: 54s after Front Yard's plate read (still valid for vehicle),
@@ -1532,8 +1541,8 @@ async def test_fresh_plate_read_does_not_extend_inherited_person_expiry(tmp_path
             ],
         )
     )
-    assert all("Colin" not in p for p in vision.calls[-1]["people"])
-    assert any("White Tesla" in p for p in vision.calls[-1]["people"])
+    assert vision.calls[-1]["people"] == []
+    assert any("White Tesla" in label for label in vision.calls[-1]["vehicles"])
     assert [i["name"] for i in notifier.calls[-1]["identities"]] == ["White Tesla"]
 
 

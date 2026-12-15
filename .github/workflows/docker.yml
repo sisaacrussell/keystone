@@ -4,18 +4,21 @@ name: Docker
 # one container, for Unraid) for amd64 and arm64. main pushes :edge; a vX.Y.Z tag
 # pushes :X.Y.Z, :X.Y and :latest. The Release workflow starts this workflow for the
 # tag it creates, because tags pushed with GITHUB_TOKEN don't trigger workflows.
-# Pull requests build the images without pushing.
+# Pull requests and forks build the images without pushing.
 # Keystone and Keystone AIO also publish corresponding -intel and -cuda tags for amd64.
 #
 # Each platform builds on a native runner, because emulating arm64 with QEMU made the
 # pip install layer about ten times slower. On pushes, each build uploads its image by
 # digest and the merge job tags one multi-platform manifest per image.
+# Changes only to the docs site (docs/) don't build images; tag pushes always do.
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore: ["docs/**"]
   pull_request:
+    paths-ignore: ["docs/**"]
   workflow_dispatch:
 
 permissions:
@@ -66,7 +69,7 @@ jobs:
 
       - &ghcr-login
         uses: docker/login-action@v3
-        if: github.event_name != 'pull_request'
+        if: github.repository == 'seeARMS/keystone' && github.event_name != 'pull_request'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -82,6 +85,11 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha
+          labels: &oci-labels |
+            org.opencontainers.image.url=https://keystone.armstr.ng
+            org.opencontainers.image.documentation=https://keystone.armstr.ng
+            org.opencontainers.image.authors=Colin Armstrong <colin@armstr.ng>
+            org.opencontainers.image.vendor=Colin Armstrong (https://armstr.ng)
 
       - id: build
         uses: docker/build-push-action@v6
@@ -90,13 +98,13 @@ jobs:
           file: ${{ matrix.image.dockerfile }}
           platforms: linux/${{ matrix.platform.arch }}
           labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ github.repository == 'seeARMS/keystone' && github.event_name != 'pull_request' }}
           cache-from: type=gha,scope=${{ env.IMAGE }}-${{ matrix.platform.arch }}
           # A pull request's cache would serve only that pull request and could evict main's.
-          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}-{1}', env.IMAGE, matrix.platform.arch) || '' }}
+          cache-to: ${{ github.repository == 'seeARMS/keystone' && github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}-{1}', env.IMAGE, matrix.platform.arch) || '' }}
 
       - name: Export digest
-        if: github.event_name != 'pull_request'
+        if: github.repository == 'seeARMS/keystone' && github.event_name != 'pull_request'
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
@@ -105,7 +113,7 @@ jobs:
 
       # Arch comes first so the merge job's pattern for keystone doesn't also match keystone-aio.
       - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request'
+        if: github.repository == 'seeARMS/keystone' && github.event_name != 'pull_request'
         with:
           name: digest-${{ matrix.platform.arch }}-${{ matrix.image.name }}
           path: ${{ runner.temp }}/digests/*
@@ -113,7 +121,7 @@ jobs:
           retention-days: 1
 
   merge:
-    if: github.event_name != 'pull_request'
+    if: github.repository == 'seeARMS/keystone' && github.event_name != 'pull_request'
     needs: image
     runs-on: ubuntu-latest
     permissions:
@@ -182,6 +190,7 @@ jobs:
           images: ${{ env.IMAGE }}
           flavor: suffix=-intel,onlatest=true
           tags: *tags
+          labels: *oci-labels
 
       - uses: docker/build-push-action@v6
         with:
@@ -189,11 +198,11 @@ jobs:
           file: ${{ matrix.image.dockerfile }}
           target: intel
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.repository == 'seeARMS/keystone' && github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ env.IMAGE }}-amd64-intel
-          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}-amd64-intel', env.IMAGE) || '' }}
+          cache-to: ${{ github.repository == 'seeARMS/keystone' && github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}-amd64-intel', env.IMAGE) || '' }}
 
   cuda:
     runs-on: ubuntu-latest
@@ -222,6 +231,7 @@ jobs:
           images: ${{ env.IMAGE }}
           flavor: suffix=-cuda,onlatest=true
           tags: *tags
+          labels: *oci-labels
 
       - uses: docker/build-push-action@v6
         with:
@@ -229,7 +239,7 @@ jobs:
           file: ${{ matrix.image.dockerfile }}
           target: cuda
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.repository == 'seeARMS/keystone' && github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           # Reuse the runtime stage cached by the amd64 image build, but export nothing:

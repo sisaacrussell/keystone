@@ -1,0 +1,150 @@
+---
+title: Virtual AI Port (aiport)
+description: Every aiport.* key in config.yaml for third-party ONVIF cameras, YOLOX detection, ONVIF motion alarms, Silero VAD speech, YAMNet Smart Audio alarms, animal verification and package detection.
+---
+
+The built-in virtual AI Port (`UP AI PORT X`, `0xa5f5`) for ONVIF cameras and older UniFi cameras without smart detections. See [Third-party cameras](/docs/features/third-party-cameras/) and [Configuration overview](/docs/reference/configuration/).
+
+<div id="aiport" />
+
+## Adoption and network [#aiport-adoption]
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `enabled` | `false` | `KEYSTONE_AIPORT_ENABLED` | Enable the virtual AI Port. See [Enable the AI Port](/docs/features/third-party-cameras/#enable-the-ai-port). |
+| `hostname` | `keystone-aiport` | `KEYSTONE_AIPORT_HOSTNAME` | Name the AI Port advertises. Give each extra instance its own. |
+| `mgmt_port` | `443` | `KEYSTONE_AIPORT_MGMT_PORT` | Protect hardcodes TCP `443` for AI Port adoption, so changing this alone fails adoption. Move conflicting host services off `443` or use a dedicated LAN IP. For macOS development with a PF redirect, use `8443`. |
+| `bind_host` | empty (`device.bind_host`) | `KEYSTONE_AIPORT_BIND_HOST` | Optional dedicated IP to bind `:443` |
+| `advertise_ip` | empty (`device.advertise_ip`) | `KEYSTONE_AIPORT_ADVERTISE_IP` | Optional dedicated LAN IP advertised to Protect |
+| `mac` | empty | `KEYSTONE_AIPORT_MAC` | Auto-generated (unicast Ubiquiti OUI prefix for Protect 7.4.118+ compatibility) and persisted under `<state_dir>/aiport` if blank. Changing it clears stale adoption state so Protect can re-adopt. |
+| `restream_tls` | `false` | `KEYSTONE_AIPORT_RESTREAM_TLS` | Pull paired UniFi cameras from Protect's RTSPS restream (TCP `7441`) instead of plain RTSP (`7447`). Protect serves the same stream token on both. |
+| `username`, `password` | `ubnt`, `ubnt` | — | Initial adoption credentials. A custom password disables the factory `ubnt`/`ui` fallbacks. |
+| `model`, `sysid`, `firmware_version`, `mgmt_use_tls` | `UP AI PORT X`, `0xa5f5`, `5.0.0`, `true` | — | Identity Keystone reports to Protect. The `0xa5f5` profile has `3.0` capacity points (vs. `1.0` on a standard `UP-AI-Port`), enough for up to 10× 1080p ONVIF cameras. Leave them at their defaults. |
+
+## Detection [#aiport-detection]
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `detector_variant` | `yolox_m` | `KEYSTONE_AIPORT_DETECTOR_VARIANT` | `yolox_tiny` (416 px), or `yolox_s`, `yolox_m`, `yolox_l` (640 px). `yolox_tiny` is part of the Lite settings for slow hosts. |
+| `detector_threads` | `2` | — | ONNX threads for YOLOX |
+| `detector_model_dir` | `<state_dir>/models/yolox` | — | YOLOX model folder |
+| `detector_auto_download` | `true` | — | Download the SHA-256-verified YOLOX weights on first use |
+| `detect_fps` | `1.0` | `KEYSTONE_AIPORT_DETECT_FPS` | Frames analyzed per second per camera. A new camera alarm wakes analysis at this rate. |
+| `analyze_max_width` | `960` | `KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH` | Analyzer frame width cap. Never upscales, minimum `320`, rounded down to an even number. `640` lowers decode CPU on small hosts without affecting detection zone accuracy. |
+| `snapshot_max_width` | `1920` | `KEYSTONE_AIPORT_SNAPSHOT_MAX_WIDTH` | Width cap for snapshot JPEGs used for thumbnails and face scans. FFmpeg encodes one extra JPEG per sampled frame without upscaling. A missing snapshot falls back to the matching analyzer frame. Accepts `0` or a width of at least `320`. Only widths above `analyze_max_width` enable the extra output. |
+| `motion_crops` | `0` | `KEYSTONE_AIPORT_MOTION_CROPS` | Snapshot-resolution crops scanned per analyzed frame around compact foreground motion that no whole-frame detection explains, to find small objects and wildlife. Each crop costs one extra YOLOX inference. `0` turns it off. Range `0`–`4`. See [Motion crops](/docs/features/third-party-cameras/#motion-crops). |
+| `motion_crop_types` | `[animal]` | `KEYSTONE_AIPORT_MOTION_CROP_TYPES` | Protect object types kept from motion crops: `animal`, `person` or `vehicle`. Must be a nonempty list. The animal-only default avoids full-resolution lookalikes of people. |
+| `motion_crop_clip_animals` | `true` | `KEYSTONE_AIPORT_MOTION_CROP_CLIP_ANIMALS` | When `motion_crops` is above `0` and `animal` is in `motion_crop_types`, also classify unexplained motion with the shared search CLIP encoder to catch wildlife YOLOX misses, such as squirrels. AI-Port-only installations and text-only embedding backends skip it. |
+| `confidence_threshold` | `0.55` | — | Minimum YOLOX score. `0.55` reduces IR-night foliage and shadow false positives. |
+| `motion_threshold` | `1.8` | — | Frame-difference threshold of the motion gate that decides when YOLOX runs |
+| `stationary_timeout_seconds` | `12.0` | — | Stillness before a tracked object counts as stationary (parked). People and animals that have moved can pause for twice this long. |
+| `leave_grace_seconds` | `3.5` | — | How long a track can go unseen before its object counts as gone |
+| `reentry_seconds` | `0` | `KEYSTONE_AIPORT_REENTRY_SECONDS` | Keep an event open this long after everything leaves view, for a return in the same colors at the spot or frame edge it left by. Seconds from the last sighting, `0` disables, maximum `60`. Try `25` for a path that passes below the camera. Similar clothes at the same entrance can be grouped together, and under infrared a return starts a new event. This delays finalization of every event that ends this way. |
+| `thumbnail_priority` | `[person, animal, package, vehicle]` | `KEYSTONE_AIPORT_THUMBNAIL_PRIORITY` | Order of object types for the Protect event thumbnail. Valid types are `person`, `animal`, `package`, `vehicle`, and `licensePlate`. Unlisted types rank after listed types. Set to `[]` to rank line crossings, loitering detections, and packages first, then by confidence. |
+| `camera_clock` | empty | `KEYSTONE_AIPORT_CAMERA_CLOCK` | Experimental camera-based timestamps: `ALL`, or one camera device ID (quote it in YAML). Empty uses the default timing. Replaces the development variable `KEYSTONE_EXPERIMENT_CAMERA_CLOCK`. See [Detection timing](/docs/features/third-party-cameras/#detection-timing). |
+| `substream_discovery` | `true` | `KEYSTONE_AIPORT_SUBSTREAM_DISCOVERY` | Query ONVIF `GetProfiles`/`GetStreamUri` so Protect's `video2`/`video3` use the camera's H.264 substream. Set `false` on single-session Wi-Fi cameras. See [Substreams](/docs/features/third-party-cameras/#substreams). |
+| `flv_audio_header_timeout` | `15` | `KEYSTONE_AIPORT_FLV_AUDIO_HEADER_TIMEOUT` | Seconds to wait for the initial FLV audio header before falling back to video-only (retried on reconnect). Range `2`–`120`. |
+
+## Camera motion events [#aiport-camera-motion]
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `camera_motion_events` | `"off"` | — | `auto` uses a verified ONVIF camera's own motion alarm after its first active notification. `"off"` (or `false`) keeps frame-based detection and clears all saved choices on restart. Only `auto` and `off` are accepted. |
+| `onvif_motion_sources` | `{}` | — | Optional trusted Events URLs, keyed by paired camera MAC (any case, with colons or hyphens). Each MAC may appear once. |
+| `onvif_motion_sources.<mac>.events_url` | required | — | The camera's ONVIF Events service, `http://` or `https://`, with no credentials or fragment in the URL |
+| `onvif_motion_sources.<mac>.username` | empty | — | Login for that service. With a configured source, Keystone uses these credentials instead of the paired stream login. |
+| `onvif_motion_sources.<mac>.password_env` | empty | — | Name of the environment variable that holds the password. Requires `username`. If the variable is unset, that camera reports `credential-unavailable` and keeps frame motion. |
+| `onvif_motion_sources.<mac>.source_token` | empty | — | On a multi-input encoder, the source token for the paired input, such as `VideoSource_1` |
+
+```yaml title="config.yaml"
+aiport:
+  camera_motion_events: auto
+  onvif_motion_sources:
+    "00:00:5e:00:53:01":
+      events_url: "https://192.0.2.10/onvif/events"
+      # username: motion-reader
+      # password_env: CAMERA_ONVIF_PASSWORD
+      # source_token: VideoSource_1
+```
+
+See [Camera motion events](/docs/features/third-party-cameras/#camera-motion-events) and [Nest](/docs/features/third-party-cameras/#nest).
+
+## Speech detection [#aiport-speech]
+
+Protect `alrmSpeak` / `EventSmartAudio` with the ~2 MB MIT Silero VAD model. It unlocks Protect's speech detection and native Speech-to-Text for audio-capable paired cameras. Nothing runs (no audio FFmpeg, no model download) until Protect enables speech or audio alarm detection for a camera with a microphone; then one shared 16 kHz audio decoder runs per camera. See [Smart audio](/docs/features/speech-and-audio/#smart-audio).
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `audio_vad_enabled` | `true` | `KEYSTONE_AIPORT_AUDIO_VAD_ENABLED` | Speech detection on paired cameras |
+| `audio_vad_model_dir` | `<state_dir>/models/silero-vad` | `KEYSTONE_AIPORT_AUDIO_VAD_MODEL_DIR` | Model folder |
+| `audio_vad_auto_download` | `true` | `KEYSTONE_AIPORT_AUDIO_VAD_AUTO_DOWNLOAD` | Fetch the pinned, SHA-256-verified model on first use |
+| `audio_vad_threads` | `1` | `KEYSTONE_AIPORT_AUDIO_VAD_THREADS` | One shared ONNX session for all cameras. Range `1`–`16`. |
+| `audio_vad_threshold` | `0.55` | `KEYSTONE_AIPORT_AUDIO_VAD_THRESHOLD` | Speech probability needed to start (and keep, minus `0.15`) an event. Range `0.05`–`0.99`. |
+| `audio_vad_min_speech_ms` | `600` | `KEYSTONE_AIPORT_AUDIO_VAD_MIN_SPEECH_MS` | Sustained speech before `enter`; the start time is backdated by this. Range `32`–`10000`. |
+| `audio_vad_hangover_ms` | `2000` | `KEYSTONE_AIPORT_AUDIO_VAD_HANGOVER_MS` | Silence that ends a speech event. Range `100`–`60000`. |
+| `audio_vad_max_event_seconds` | `90` | `KEYSTONE_AIPORT_AUDIO_VAD_MAX_EVENT_SECONDS` | Split very long conversations into separate events. Range `5`–`3600`. |
+| `audio_vad_min_dbfs` | `-45.0` | `KEYSTONE_AIPORT_AUDIO_VAD_MIN_DBFS` | Noise-floor gate in dBFS that skips quiet mic hiss. `-90` disables. Range `-90`–`0`. |
+| `audio_vad_yamnet_verify` | `true` | `KEYSTONE_AIPORT_AUDIO_VAD_YAMNET_VERIFY` | Confirm Silero VAD candidates with YAMNet (rejects birds, animals and wind) |
+| `audio_vad_yamnet_threshold` | `0.20` | `KEYSTONE_AIPORT_AUDIO_VAD_YAMNET_THRESHOLD` | Minimum YAMNet human-speech score required to confirm `alrmSpeak`. Range `0.05`–`0.95`. |
+
+## Smart Audio alarms [#aiport-audio-alarms]
+
+Bark, baby cry, smoke, CO, siren, burglar/car alarm, car horn and glass break, via the ~16 MB Apache-2.0 Google YAMNet ONNX model. It shares the 16 kHz PCM stream with Silero VAD and loads lazily when Protect enables an audio alarm or when confirming a Silero speech candidate.
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `audio_alarms_enabled` | `true` | `KEYSTONE_AIPORT_AUDIO_ALARMS_ENABLED` | The eight non-speech audio alarms |
+| `audio_alarms_model_dir` | `<state_dir>/models/yamnet` | `KEYSTONE_AIPORT_AUDIO_ALARMS_MODEL_DIR` | Model folder |
+| `audio_alarms_auto_download` | `true` | `KEYSTONE_AIPORT_AUDIO_ALARMS_AUTO_DOWNLOAD` | Fetch the pinned, SHA-256-verified model on first use |
+| `audio_alarms_threads` | `1` | `KEYSTONE_AIPORT_AUDIO_ALARMS_THREADS` | One shared ONNX session for all cameras. Range `1`–`16`. |
+| `audio_alarms_threshold` | `0.35` | `KEYSTONE_AIPORT_AUDIO_ALARMS_THRESHOLD` | Baseline alarm score threshold; per-alarm rules adjust it for CO, horn and glass. Range `0.05`–`0.99`. |
+| `audio_alarms_hop_ms` | `480` | `KEYSTONE_AIPORT_AUDIO_ALARMS_HOP_MS` | Sliding hop across the 975 ms YAMNet window. Range `100`–`2000`. |
+| `audio_alarms_hangover_ms` | `3500` | `KEYSTONE_AIPORT_AUDIO_ALARMS_HANGOVER_MS` | Quiet time before ending an active alarm event. Range `100`–`60000`. |
+| `audio_alarms_cooldown_ms` | `5000` | `KEYSTONE_AIPORT_AUDIO_ALARMS_COOLDOWN_MS` | Per-alarm cooldown after an event closes. Range `0`–`300000`. |
+| `audio_alarms_max_event_seconds` | `90` | `KEYSTONE_AIPORT_AUDIO_ALARMS_MAX_EVENT_SECONDS` | Longest alarm event. Range `5`–`3600`. |
+| `audio_alarms_min_dbfs` | `-42.0` | `KEYSTONE_AIPORT_AUDIO_ALARMS_MIN_DBFS` | Noise-floor gate in dBFS that skips silent YAMNet windows. `-90` disables. Range `-90`–`0`. |
+
+## Animal verification [#aiport-animal-verification]
+
+An optional second look at YOLOX animal candidates using the existing search CLIP encoder, for cameras with Animal enabled in Protect. AI-Port-only installations and text-only embedding backends keep YOLOX detections. See [Animal verification](/docs/features/third-party-cameras/#animal-verification).
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `animal_clip_verify` | `false` | `KEYSTONE_AIPORT_ANIMAL_CLIP_VERIFY` | Turn verification on |
+| `animal_clip_min_margin` | `-0.02` | `KEYSTONE_AIPORT_ANIMAL_CLIP_MIN_MARGIN` | Required best animal minus best look-alike cosine score. A higher margin can also suppress genuine animals. Range `-1`–`1`. |
+| `animal_clip_timeout_seconds` | `2` | `KEYSTONE_AIPORT_ANIMAL_CLIP_TIMEOUT_SECONDS` | Maximum wait for this frame; busy cameras pass their candidates through. Range `0.1`–`30`. |
+| `animal_clip_cache_seconds` | `8` | `KEYSTONE_AIPORT_ANIMAL_CLIP_CACHE_SECONDS` | Reuse a decision for a nearly identical box on this camera. `0` disables reuse. |
+| `animal_clip_positive_prompts` | 7 built-in animal prompts | `KEYSTONE_AIPORT_ANIMAL_CLIP_POSITIVE_PROMPTS` | Replaces the built-in animal prompts. Must be a nonempty list of text. |
+| `animal_clip_negative_prompts` | 9 built-in look-alike prompts | `KEYSTONE_AIPORT_ANIMAL_CLIP_NEGATIVE_PROMPTS` | Replaces the built-in look-alike prompts. Must be a nonempty list of text. |
+
+The built-in prompt lists, and an example for a wildlife camera:
+
+```yaml title="config.yaml"
+aiport:
+  animal_clip_verify: true
+  # Built-in defaults:
+  # animal_clip_positive_prompts: ["a photo of a dog", "a photo of a domestic cat", "a photo of a bird",
+  #   "a photo of a horse", "a photo of a sheep", "a photo of a cow", "a photo of a bear"]
+  # animal_clip_negative_prompts: ["a photo of a person wearing a coat", "a photo of a person walking",
+  #   "a photo of a person's legs and shoes", "a photo of a bag or a suitcase", "a photo of a piece of clothing",
+  #   "a photo of furniture", "a photo of an empty hallway", "a photo of an empty floor", "a photo of a vehicle"]
+  # Wildlife camera example (each list replaces the built-in one):
+  animal_clip_positive_prompts: ["a photo of a bird", "a photo of a deer", "a photo of a fox"]
+  animal_clip_negative_prompts: ["a photo of leaves", "a photo of a branch", "a photo of a person"]
+```
+
+## Package detection [#aiport-package]
+
+Native Protect Package Detection (`package` and `packageMaincam`) via the Apache-2.0 D-FINE Small Objects365 ONNX model plus optional zero-shot CLIP verification. Lazy: nothing downloads or loads until Protect enables Package Detection for at least one paired camera.
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `package_enabled` | `true` | `KEYSTONE_AIPORT_PACKAGE_ENABLED` | Advertise and run package detection |
+| `package_quantization` | `int8` | `KEYSTONE_AIPORT_PACKAGE_QUANTIZATION` | `int8` (~11 MB), `fp16` (~21 MB) or `fp32` (~42 MB) |
+| `package_model_dir` | `<state_dir>/models/dfine-package` | `KEYSTONE_AIPORT_PACKAGE_MODEL_DIR` | Model folder |
+| `package_auto_download` | `true` | `KEYSTONE_AIPORT_PACKAGE_AUTO_DOWNLOAD` | Fetch the pinned, SHA-256-verified ONNX weights on first use |
+| `package_confidence_threshold` | `0.45` | `KEYSTONE_AIPORT_PACKAGE_CONFIDENCE_THRESHOLD` | Minimum D-FINE Objects365 Storage box score (`+0.10` without CLIP). Range `0.05`–`0.99`. |
+| `package_clip_verify` | `true` | `KEYSTONE_AIPORT_PACKAGE_CLIP_VERIFY` | Confirm candidate crops with the shared CLIP model (rejects bins, planters and chairs) |
+| `package_clip_min_margin` | `0.02` | `KEYSTONE_AIPORT_PACKAGE_CLIP_MIN_MARGIN` | Required CLIP positive-vs-negative cosine margin. Range `-1`–`1`. |
+| `package_scan_interval_seconds` | `2.0` | `KEYSTONE_AIPORT_PACKAGE_SCAN_INTERVAL_SECONDS` | Minimum seconds between scans per camera during motion or activity. Range `0.25`–`300`. |
+| `package_threads` | `2` | `KEYSTONE_AIPORT_PACKAGE_THREADS` | Shared ONNX CPU threads for D-FINE inference. Range `1`–`16`. |

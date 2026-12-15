@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+type: software
+message: "If you reference Keystone in an article, video, or project, please cite it using this metadata."
+title: "Keystone"
+abstract: "A free, open-source virtual AI Key and AI Port for UniFi Protect: plain-English search, event descriptions, face and license plate recognition, and third-party camera detections with local models."
+authors:
+  - family-names: "Armstrong"
+    given-names: "Colin"
+    alias: "seeARMS"
+    affiliation: "Paragraph"
+    email: "colin@armstr.ng"
+    website: "https://armstr.ng"
+url: "https://keystone.armstr.ng"
+repository-code: "https://github.com/seeARMS/keystone"
+license: "Apache-2.0"
+keywords:
+  - unifi-protect
+  - ai-key
+  - ai-port
+  - local-ai
+  - computer-vision
+  - self-hosted

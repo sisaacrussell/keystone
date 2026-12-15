@@ -1,0 +1,160 @@
+---
+title: Unraid
+searchTitle: Install Keystone on Unraid
+description: Install Keystone on Unraid from Community Apps on its own br0 IP, adopt it in Protect, and add Intel, NVIDIA or AMD GPU acceleration.
+icon: HardDrive
+---
+
+Keystone is in Unraid's Community Apps. Give it its own IP address on your LAN, enter your Protect console's IP, and adopt it in Protect. The container is the all-in-one `keystone-aio` image, with its own PostgreSQL search database for Find Anything.
+
+## Before you start [#before-you-start]
+
+Keystone needs its own IP on `br0`. Protect finds new devices by broadcast on UDP `10001`, and always adopts an AI Key on port `8080` and an AI Port on port `443`, which Unraid's own web interface already uses. Protect expects all of Keystone's ports, including `443`, `8080` and `5432`, at one address.
+
+You need UniFi Protect 7.3 or later on your network with UniFi cameras (G4 and newer) or third-party ONVIF cameras. For event descriptions, you need a vision model served by Ollama, OpenAI, an OpenAI-compatible server or Anthropic, or the built-in `openvino` model with the `-intel` image. See [Hardware sizing](/docs/hardware/sizing/) for RAM.
+
+<div id="install-from-community-apps" />
+
+## Install from Community Apps [#install]
+
+<Steps>
+<Step>
+
+### Find Keystone
+
+In the Unraid web UI, open **Apps**, search for **Keystone**, and click **Install**. It's also on the Community Apps site: [View Keystone in Unraid Community Apps](https://ca.unraid.net/apps/keystone-00kvmzc0p9mclg).
+
+</Step>
+<Step>
+
+### Set the network
+
+Set **Network Type** to `br0` and give Keystone a fixed IP address on your LAN.
+
+</Step>
+<Step>
+
+### Enter Protect and vision settings
+
+Enter your Protect controller's IP in **Protect controller IP**. If you want event descriptions, configure a vision provider and server URL. Leave them blank to start with Find Anything search only.
+
+</Step>
+<Step>
+
+### Apply
+
+Click **Apply**.
+
+</Step>
+</Steps>
+
+Keystone stores its data in `/mnt/user/appdata/keystone`: config, models, Keystone's state and the bundled search database. Leave optional fields blank to use the matching values from `config.yaml` there. Non-empty template fields override `config.yaml`, and Keystone logs each template override at startup.
+
+### Template fields [#template-fields]
+
+| Field | Default | What it does |
+| --- | --- | --- |
+| **Appdata** | `/mnt/user/appdata/keystone` | Mounted at `/data`. Config, models, Keystone's state and the bundled search database. |
+| **Protect controller IP** | Required | IP address of your UniFi Protect console. Only this address may log in to the search database. |
+| **Vision provider** | Blank | `ollama`, `openai-compatible`, `openai`, `anthropic`, `openvino`, or `disabled`. `openvino` runs a built-in caption model inside the container and needs the `-intel` image (Intel GPU, or CPU). |
+| **Vision server URL** | Blank | Base URL for Ollama (for example `http://192.0.2.50:11434`), an OpenAI-compatible server such as oMLX, LM Studio, llama.cpp or vLLM, or an OpenAI or Anthropic endpoint. With the default config, leave it blank to disable event descriptions for Ollama or OpenAI-compatible. OpenAI and Anthropic use their public API when no custom URL is configured. |
+| **Vision model** | Blank (`qwen3.5:9b` from `config.yaml`) | A vision-capable model from your provider. For `openvino`: `qwen3-vl-2b`, `qwen3-vl-4b` (default) or `qwen3-vl-8b`, downloaded once on first use. |
+| **Vision API key** | Blank | API key for your vision provider, if required. |
+| **Speech-to-Text** | `true` | Local Whisper transcripts (~0.3 GB RAM). Also enable Speech-to-Text in Protect. |
+| **License plate recognition** | `true` | Local plate reading (~0.15 GB RAM) into Protect's **Known Vehicles**. |
+| **Enhance Face** | `true` | Answers Protect's **Enhance** button with local GFPGAN. Loads only on demand and unloads when idle. |
+| **Face recognition** | `false` | Local face recognition (~0.4 GB RAM) for Protect's **Faces**. Downloads InsightFace weights licensed for non-commercial research only; check local biometric privacy laws before enabling. |
+| **AI Port** | `false` | Adds a virtual AI Port, so third-party ONVIF cameras and older UniFi cameras without smart detections get smart detections. |
+
+The advanced fields (under **Show more settings**, or in **Advanced View**) add **External PostgreSQL host**, **port**, **user** and **password** (see [Search database](#postgresql)), the [acceleration fields](#gpu-acceleration), and **Dashboard listen address**: `127.0.0.1` by default, or `0.0.0.0` to open the status dashboard on port `8088` to your LAN. The dashboard has no login and shows recent events, so only open it on a trusted network.
+
+[After adopting in Protect](/docs/after-adoption/#feature-defaults) lists the Protect setting each feature pairs with.
+
+<div id="without-community-apps" />
+
+### Manual template install [#manual-install]
+
+If you don't use Community Apps, download the template from the Unraid terminal:
+
+```bash
+wget -O /boot/config/plugins/dockerMan/templates-user/my-Keystone.xml \
+  https://raw.githubusercontent.com/seeARMS/keystone/main/unraid/keystone.xml
+```
+
+Go to **Docker → Add Container**, choose **Keystone**, and use the same network and controller settings above.
+
+<div id="adopt-it-in-protect" />
+
+## Adopt it in Protect [#adopt]
+
+Open **UniFi Protect → UniFi Devices** and adopt the **AI Key** at the IP address you gave Keystone. Then turn on **Basic Understanding** under **Settings → Intelligence**. [After adopting in Protect](/docs/after-adoption/) walks through it, including the Protect 7.4 quirk that leaves AI Summary and Speech to Text off.
+
+If Keystone and Protect are on different VLANs, nothing appears in **UniFi Devices** until discovery reaches Protect. Send one discovery packet from the Unraid terminal, using Protect's UDP discovery port:
+
+```bash
+docker exec -u keystone Keystone keystone announce --port <PROTECT_UDP_PORT>
+```
+
+Or set `discovery_controller_port` under `device:` in `/mnt/user/appdata/keystone/config.yaml` and restart the container. [Adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vlans) has the full steps.
+
+## Change settings [#change-settings]
+
+Settings without a template field live in `/mnt/user/appdata/keystone/config.yaml`. Edit it, then restart the container. Protect picks up the change without adopting Keystone again.
+
+A non-empty template field overrides the same setting in `config.yaml`, and Keystone logs each override at startup. The five feature switches start filled in with `true` or `false`, so turn Speech-to-Text, License plate recognition, Enhance Face, Face recognition or AI Port on or off in the template (for example **Face recognition** `true` rather than `faces.enabled: true`), or clear the field to use `config.yaml`. If a field still holds an Unraid option list such as `true|false`, Keystone ignores it, logs a warning and uses the value from `config.yaml` or its default.
+
+To run Keystone's command-line tool, use the `keystone` user from the Unraid terminal:
+
+```bash
+docker exec -u keystone Keystone keystone --help
+```
+
+Plain `docker exec` runs as root and can leave root-owned state files. On restart, the container gives those state files back to `keystone`. See the [CLI reference](/docs/reference/cli/).
+
+<div id="use-your-gpu" />
+
+## GPU acceleration [#gpu-acceleration]
+
+### Intel [#intel]
+
+For Intel GPU acceleration (such as Alder Lake, Raptor Lake, N100, Core Ultra or Arc, plus older Gen8, Gen9 and Gen11 graphics) on an amd64 host with `/dev/dri`:
+
+1. Switch **Repository** to `ghcr.io/seearms/keystone-aio:latest-intel` (or `:edge-intel` before the next versioned release is tagged).
+2. Choose **Add another Path, Port, Variable, Label or Device**, select **Device**, and map `/dev/dri` to `/dev/dri`.
+
+At startup, the container grants the Keystone user the numeric groups of the mapped render and card devices automatically. The `-intel` image also enables the built-in `openvino` vision provider. See [Intel GPUs](/docs/hardware/intel/).
+
+### NVIDIA [#nvidia]
+
+For NVIDIA GPU acceleration on an amd64 host:
+
+1. Install the **Nvidia-Driver** plugin.
+2. Switch **Repository** to `ghcr.io/seearms/keystone-aio:latest-cuda` (or `:edge-cuda` before the next versioned release is tagged).
+3. Add `--runtime=nvidia` to **Extra Parameters**.
+4. Set **Acceleration provider** (under **Show more settings**) to `cuda`.
+
+With `auto`, or blank with the default `config.yaml`, every model stays on the CPU. Keystone falls back to the CPU for a model that CUDA cannot run. For AI-Port-only containers, use `ghcr.io/seearms/keystone:latest-cuda` the same way. See [NVIDIA GPUs](/docs/hardware/nvidia/).
+
+### AMD [#amd]
+
+AMD GPUs get VA-API video decode for the AI Port on the standard image. Add a **Device** with `/dev/dri` as the host and container path, and keep **FFmpeg hardware acceleration** at `auto` (the default). On multi-GPU hosts where the AMD GPU is not `/dev/dri/renderD128`, set `acceleration.ffmpeg_device` in `config.yaml` (or `KEYSTONE_ACCEL_FFMPEG_DEVICE`) to the AMD render node. See [AMD GPUs](/docs/hardware/amd/).
+
+### Advanced acceleration fields [#acceleration-fields]
+
+The template's advanced acceleration fields use `config.yaml` when left blank. Set **Acceleration provider** to `auto` for automatic inference provider selection and **FFmpeg hardware acceleration** to `auto` to enable AI Port hardware video decode, or set those options in the `acceleration` section of `config.yaml`.
+
+| Field | Values |
+| --- | --- |
+| **Acceleration provider** | `auto`, `cpu`, `openvino`, `cuda`, or `migraphx`. CUDA requires the `-cuda` image and MIGraphX a compatible ONNX Runtime build. |
+| **OpenVINO device** | An OpenVINO device such as `GPU` or `AUTO:GPU,CPU`. |
+| **FFmpeg hardware acceleration** | `auto`, `vaapi`, or `none`, for AI Port video decode. |
+
+See the [`acceleration` configuration reference](/docs/reference/configuration/models-and-hardware/#acceleration) for every option.
+
+## Search database [#postgresql]
+
+The container uses bundled PostgreSQL by default. To connect an existing server instead, attach Keystone to the database's Docker network as a second network (on Unraid 7.4 and later, choose it under **Additional Networks** in the template), then set the **External PostgreSQL** fields in **Advanced View**. See [Use an existing PostgreSQL server](/docs/networking/external-postgresql/) for the full steps.
+
+## Remove Keystone [#remove]
+
+Remove the **AI Key** and any virtual **AI Ports** in Protect while Keystone is running, then stop and remove the container and, to erase its data, its Appdata directory. See [Removing Keystone](/docs/after-adoption/#removing-keystone).

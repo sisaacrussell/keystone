@@ -1,0 +1,6 @@
+{
+  "title": "Networking",
+  "icon": "Network",
+  "defaultOpen": false,
+  "pages": ["ports-and-vlans", "kubernetes-and-dedicated-ips", "external-postgresql"]
+}

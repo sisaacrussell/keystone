@@ -130,6 +130,7 @@ def test_reset_adoption_cli_confirm_dry_run_and_warnings(
     assert "device-state.json" in out.out
     assert "device.mac is pinned to 021122334455" in out.err
     assert "aiport.mac is pinned to 0266778899AA" in out.err
+    assert "Protect 7.4.118+" in out.err
     assert (state_dir / "device-state.json").is_file()
 
     # Non-interactive without --yes refuses cleanly.

@@ -1,0 +1,90 @@
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+
+/* Keystone's palette from keystone.armstr.ng (keystone-web's src/styles/global.css):
+   warm-neutral paper, hairlines, Geist + Geist Mono, one technical blue. */
+@theme {
+  --color-fd-background: #fafafa;
+  --color-fd-foreground: #171717;
+  --color-fd-muted: #f5f5f5;
+  --color-fd-muted-foreground: #666666;
+  --color-fd-popover: #ffffff;
+  --color-fd-popover-foreground: #171717;
+  --color-fd-card: #ffffff;
+  --color-fd-card-foreground: #171717;
+  --color-fd-border: #ebebeb;
+  --color-fd-primary: #006bff;
+  --color-fd-primary-foreground: #ffffff;
+  --color-fd-secondary: #f5f5f5;
+  --color-fd-secondary-foreground: #171717;
+  --color-fd-accent: #f0f0f0;
+  --color-fd-accent-foreground: #171717;
+  --color-fd-ring: #006bff;
+  --color-fd-info: #006bff;
+  --color-fd-success: #0b7d3a;
+  --color-fd-warning: #9a5700;
+  --color-fd-error: #cf2530;
+
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root {
+  color-scheme: light dark;
+}
+
+.light {
+  color-scheme: light;
+}
+
+.dark {
+  color-scheme: dark;
+  --color-fd-background: #0a0a0a;
+  --color-fd-foreground: #ededed;
+  --color-fd-muted: #1a1a1a;
+  --color-fd-muted-foreground: #a1a1a1;
+  --color-fd-popover: #111111;
+  --color-fd-popover-foreground: #ededed;
+  --color-fd-card: #111111;
+  --color-fd-card-foreground: #ededed;
+  --color-fd-border: #242424;
+  --color-fd-primary: #3d8fff;
+  --color-fd-primary-foreground: #0a0a0a;
+  --color-fd-secondary: #1a1a1a;
+  --color-fd-secondary-foreground: #ededed;
+  --color-fd-accent: #1f1f1f;
+  --color-fd-accent-foreground: #ededed;
+  --color-fd-ring: #3d8fff;
+  --color-fd-info: #3d8fff;
+  --color-fd-success: #45d07a;
+  --color-fd-warning: #f2a93b;
+  --color-fd-error: #ff6b70;
+}
+
+.dark #nd-sidebar {
+  --color-fd-muted: #1a1a1a;
+  --color-fd-secondary: #1a1a1a;
+  --color-fd-muted-foreground: #a1a1a1;
+}
+
+html {
+  scrollbar-gutter: stable;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+html > body[data-scroll-locked] {
+  margin-right: 0px !important;
+  --removed-body-scroll-bar-size: 0px !important;
+}
+
+/* Wide reference tables scroll inside the page instead of squeezing their columns. */
+.prose table code {
+  white-space: nowrap;
+}
+
+/* Legacy fragment targets sit just before the section they used to identify. */
+.prose div[id]:empty {
+  @apply scroll-m-28;
+}

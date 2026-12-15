@@ -33,6 +33,14 @@ export interface SearchStatus {
   imageQueriesServed?: number
 }
 
+export interface SearchDbStatus {
+  monitored?: boolean
+  state?: "not_monitored" | "waiting" | "connected" | "unreachable" | "not_saving" | "query_failed"
+  message?: string
+  lastSessionSecondsAgo?: number | null
+  lastWriteSecondsAgo?: number | null
+}
+
 export interface WorkerStatus {
   queued?: number
   active?: number
@@ -66,6 +74,23 @@ export interface VisionStatus {
   frameLayout?: string
   layout?: string
   protectAiSummary?: boolean
+  /** vision.provider openvino: the built-in caption model. */
+  local?: VisionLocalStatus
+}
+
+export interface VisionLocalStatus {
+  model?: string
+  label?: string
+  state?: string // idle | downloading | loading | ready | failed
+  device?: string | null
+  requestedDevice?: string
+  fallbackReason?: string | null
+  lastError?: string | null
+  loadSeconds?: number | null
+  sizeBytes?: number
+  downloadedBytes?: number
+  repo?: string
+  revision?: string
 }
 
 export interface EmbeddingsStatus {
@@ -207,6 +232,8 @@ export interface PairedCamera {
   height?: number
   fps?: number
   relayRunning?: boolean
+  avcIncompatible?: boolean
+  relayError?: string | null
   bytesSent?: number
   channels?: Record<string, ChannelInfo>
   enabledTypes?: string[]
@@ -218,6 +245,13 @@ export interface PairedCamera {
   enabledAudioTypes?: string[]
   smartDetectAudioTypes?: string[]
   framesAnalyzed?: number
+  /** Total sampled frames skipped to stay live since pairing. */
+  framesDropped?: number
+  analyzerStalled?: boolean
+  /** Longest time a frame waited to be decoded in the last five minutes. */
+  analyzerLagMs?: number
+  /** Sampled frames skipped to stay live in the last five minutes. */
+  analyzerDroppedRecent?: number
   eventsEmitted?: number
   audioEventsEmitted?: number
   facesDetected?: number
@@ -275,6 +309,7 @@ export interface KeystoneStatus {
   acceleration?: AccelerationStatus
   control?: ControlStatus
   search?: SearchStatus
+  searchDb?: SearchDbStatus
   worker?: WorkerStatus
   vision?: VisionStatus
   embeddings?: EmbeddingsStatus

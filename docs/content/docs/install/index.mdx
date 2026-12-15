@@ -1,0 +1,78 @@
+---
+title: Choose a platform
+searchTitle: Install Keystone for UniFi Protect
+description: Compare Keystone's install methods (Home Assistant OS, Docker Compose, Proxmox, Debian/Ubuntu, Unraid, macOS, manual Python) and pick one.
+icon: Download
+---
+
+Keystone runs on a computer you already have, on the same network as UniFi Protect. Pick the install method that matches your setup, start Keystone, and adopt it in Protect like Ubiquiti's AI Key. Every method sets up both Keystone and the local search database (PostgreSQL with `pgvector`) that Protect 7.3+ uses for Find Anything. With the manual Python install, you set that database up yourself.
+
+<Cards>
+  <Card icon="Home" title="Home Assistant OS" href="/docs/install/home-assistant/" description="Install the Keystone app from a link; Home Assistant keeps it updated." />
+  <Card icon="Container" title="Docker Compose" href="/docs/install/docker/" description="Linux host with Docker Compose, including Home Assistant Container and NAS hosts." />
+  <Card icon="Server" title="Proxmox LXC, Debian or Ubuntu" href="/docs/install/proxmox-linux/" description="One command creates a Debian container, or installs natively with systemd." />
+  <Card icon="HardDrive" title="Unraid" href="/docs/install/unraid/" description="Install from Community Apps on its own br0 IP." />
+  <Card icon="Laptop" title="macOS (Homebrew)" href="/docs/install/macos/" description="Native install on a Mac, with LaunchDaemons for headless use." />
+  <Card icon="Terminal" title="Manual Python" href="/docs/install/manual-python/" description="Python 3.12+ from source, without Docker or the installers." />
+</Cards>
+
+<div id="what-you-need" />
+
+## What you need [#requirements]
+
+- **UniFi Protect 7.3 or later.** No AI Key or AI Port needed. Keystone is tested on Protect 7.3.74, 7.4.112 and 7.4.114. Backfilling older events needs Protect 7.3.74 or later.
+- **A host on Protect's network.** Home Assistant OS, Proxmox, Unraid, Docker, Debian/Ubuntu, or macOS 15+ via Homebrew (Apple Silicon or Intel). A container or VM is fine on Linux. Put it on the same LAN/VLAN as the Protect console with a fixed IP address (a DHCP reservation or a static IP), so Protect can discover it and keep finding it. For another VLAN, see [Adopting across VLANs](#different-vlans) below.
+- **About 4 GiB of RAM.** Search and detections run on the CPU. Lighter settings need about 2 GiB; everything on, about 8. See [Hardware sizing](/docs/hardware/sizing/).
+- **A vision model for descriptions (optional).** Ollama on the same computer or another with a GPU, the built-in OpenVINO model on an Intel machine, or a hosted API. Leave it blank to use Find Anything search without descriptions.
+
+Keystone has to sit on Protect's network at its host's own IP address, so Protect can discover and adopt it. That's why the Docker install uses host networking, and why Docker Desktop on a Mac or Windows PC (and OrbStack) is a poor fit: they rewrite inbound LAN source addresses and don't pass LAN UDP `10001` broadcasts through. Use the [macOS guide](/docs/install/macos/), or a Linux VM bridged to your LAN. If NAT is unavoidable, see [Docker Desktop and OrbStack](/docs/install/docker/#nat).
+
+<div id="choose-your-platform" />
+
+## Pick a platform [#platforms]
+
+| Platform | Choose it if |
+| --- | --- |
+| [Home Assistant OS](/docs/install/home-assistant/) | You already run Home Assistant OS on a mini PC, NUC, VM or Home Assistant Green. It installs from a link, and updates come through Home Assistant. |
+| [Docker Compose](/docs/install/docker/) | You have a Linux host with Docker Compose and Python 3. Prebuilt images for amd64 and arm64. Also the choice for **Home Assistant Container**, which has no apps: run Keystone alongside it with Docker Compose. |
+| [Proxmox LXC](/docs/install/proxmox-linux/#proxmox-lxc) | You run Proxmox VE. One command on the host creates a Debian 13 container with Keystone in it. |
+| [Debian or Ubuntu](/docs/install/proxmox-linux/#debian-ubuntu) | You want a native install, run by systemd, on Debian 13+ or Ubuntu 24.04+, in a container, a VM or on bare metal. |
+| [Unraid](/docs/install/unraid/) | You run Unraid. Keystone is in Community Apps. |
+| [macOS (Homebrew)](/docs/install/macos/) | You have a Mac running macOS 15 Sequoia or later on Protect's LAN, such as a Mac mini. It runs natively, with no Docker VM. |
+| [Manual Python](/docs/install/manual-python/) | You want to run Keystone from a source checkout with Python 3.12+, without Docker or the installers, and manage PostgreSQL yourself. |
+
+## Compare install methods [#compare]
+
+| Platform | What it installs | GPU options | Config lives in | Update with |
+| --- | --- | --- | --- | --- |
+| Home Assistant OS | The Keystone app (`amd64` or `aarch64`) with bundled PostgreSQL and `pgvector` | Automatic: Intel OpenVINO and VA-API on `amd64`, AMD VA-API video decode; CPU on `aarch64` | The app's **Configuration** tab; other settings in `/data/config.yaml` | **Settings → Apps → Keystone** |
+| Docker Compose | `keystone` and `keystone-postgres` containers with host networking | Intel override (`latest-intel`), NVIDIA CUDA override (`latest-cuda`), AMD VA-API decode on the standard image | `config.yaml` and `.env` next to `docker-compose.yml` | `docker compose pull && docker compose up -d` |
+| Proxmox LXC | An unprivileged Debian 13 LXC (2 cores, 4 GB RAM, 16 GB disk) running the native install below | Intel OpenVINO and VA-API, with the GPU mapped into the container | `/etc/keystone/config.yaml` in the container | Rerun the installer inside the container with the new release tag |
+| Debian or Ubuntu | Keystone in `/opt/keystone`, a `keystone` systemd service, and PostgreSQL with `pgvector` | Intel OpenVINO and VA-API, NVIDIA CUDA (`KEYSTONE_ACCEL=cuda`) | `/etc/keystone/config.yaml` | Rerun the installer with the new release tag |
+| Unraid | The `keystone-aio` container with bundled PostgreSQL, on its own `br0` IP | `keystone-aio:latest-intel` with `/dev/dri`, `keystone-aio:latest-cuda` with the Nvidia-Driver plugin, AMD VA-API decode | Template fields, and `/mnt/user/appdata/keystone/config.yaml` | Unraid's container update (the template tracks `:latest`) |
+| macOS (Homebrew) | Native Keystone and Homebrew PostgreSQL with `pgvector`, as system LaunchDaemons | Apple Silicon CoreML and VideoToolbox decode | `$(brew --prefix)/etc/keystone/config.yaml` | `brew upgrade keystone`, then rerun `install-daemons` |
+| Manual Python | Keystone in a Python virtual environment; you install PostgreSQL 16+ with `pgvector` | Any ONNX Runtime build you install, selected with `acceleration.provider` | The `config.yaml` you pass with `-c` | Update your checkout and reinstall |
+
+GPU details for each vendor are under [Intel](/docs/hardware/intel/), [NVIDIA](/docs/hardware/nvidia/), [AMD](/docs/hardware/amd/) and [Apple Silicon](/docs/hardware/apple-silicon/). Search, third-party camera detections, faces, plates and transcripts all run well on the CPU.
+
+<div id="keystone-and-protect-on-different-vlans" />
+
+## Keystone and Protect on different VLANs [#different-vlans]
+
+Protect finds a new AI Key by UDP broadcast on port `10001`, so on its own it can't see Keystone on another VLAN. Discovery is only needed once: after adoption, Keystone connects to Protect over TCP. Either relay UDP `10001` between the two VLANs, or send Protect one discovery packet with `keystone announce --port <PROTECT_UDP_PORT>`. Then allow the [required ports](/docs/networking/ports-and-vlans/#ports) between the VLANs.
+
+When your UniFi console is also the router for Keystone's VLAN, as a UDM or UCG often is, Protect connects from its own address on that VLAN. Add that address to `controller.trusted_peers` so adoption and PostgreSQL accept it. [Adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vlans) has the full steps for every platform, and [Console as router](/docs/networking/ports-and-vlans/#console-as-router) covers the gateway case.
+
+<div id="adopt-keystone-in-protect" />
+
+## Next step [#next-step]
+
+Once Keystone is running, adopt it in **UniFi Protect → UniFi Devices** and turn on the features you want. See [After adopting in Protect](/docs/after-adoption/).
+
+<div id="turn-on-the-features-you-want" />
+
+See [Feature defaults](/docs/after-adoption/#feature-defaults) for the switches to enable in Keystone and Protect.
+
+<div id="check-that-its-working" />
+
+[Test a search](/docs/after-adoption/#test-a-search) after adoption and check the [status dashboard](/docs/features/dashboard-and-integrations/#dashboard) for service health.

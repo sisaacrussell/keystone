@@ -1,0 +1,392 @@
+---
+title: Event descriptions
+description: Write a sentence for every Protect event with Ollama, an OpenAI-compatible server, the built-in OpenVINO model or a hosted API, and tune prompts, filters and limits.
+icon: Sparkles
+---
+
+Event descriptions turn vague *"Vehicle detected"* alerts into sentences like *"White sedan driving past on the driveway"* or *"UPS driver carrying a cardboard box to the front porch."* Keystone checks multiple moments in each clip so passing cars aren't called parked, shares recent context across cameras, and supports one-click summaries on any event.
+
+Descriptions need a vision model. Run one with Ollama on a computer with a GPU, use the [built-in OpenVINO model](#openvino) on an Intel machine, or use a hosted API. To choose hardware for the model, see [What computer do I need?](/docs/hardware/sizing/#what-computer). Find Anything search and detections work without a vision model.
+
+## How it works [#how-it-works]
+
+By default, Keystone sends up to 3 chronological frames to the vision model. It uses Protect detection timestamps to cover different phases of an event and requests short additional clips when selected frames are outside the primary export. When detection timestamps are sparse, Keystone samples around the event's key moment.
+
+Keystone maps the resulting caption and tags onto Protect's built-in tag vocabulary (`ramTags`, 5,375 tags such as `tesla`, `ups`, `dog`, `backpack` and `red`), so Protect's filters and automations work with it. Optional [camera layout hints](#camera-hints) and recent sightings from other cameras give the model more context.
+
+<VisionPipelineDiagram />
+
+## Turn on event descriptions [#turn-on]
+
+<Steps>
+<Step>
+
+### Point Keystone at a vision model
+
+Set `vision` in `config.yaml` to a vision-capable model (see [Providers](#providers)), then restart Keystone. In the Home Assistant app, set `vision_provider`, `vision_base_url`, `vision_model` and `vision_api_key` on the **Configuration** tab instead ([details](/docs/install/home-assistant/#configuration)).
+
+</Step>
+<Step>
+
+### Turn on AI Summary in Protect
+
+Open **Protect → Settings → Intelligence** and enable **Basic Understanding**: toggle it **Off → On** and click **Apply Changes**, or choose **Selected Only** and enable the **AI Summary** icon. On Protect 7.3, enable **AI Summary**. [Protect 7.4 Basic Understanding](/docs/after-adoption/#protect-7-4-basic-understanding) explains why the toggle is needed.
+
+</Step>
+<Step>
+
+### Read descriptions in Protect
+
+Open an event and click the **NeXT AI Summary** sparkle button in the player toolbar. Protect remembers it open afterward.
+
+</Step>
+</Steps>
+
+## Providers [#providers]
+
+Set `vision.provider` to `ollama` (the default), `openai-compatible`, `openvino`, `openai`, `anthropic` or `disabled`.
+
+<Tabs items={['Ollama', 'LM Studio, oMLX, llama.cpp, vLLM', 'Built-in (OpenVINO)', 'OpenAI', 'Anthropic', 'Gemini', 'Off']}>
+<Tab value="Ollama">
+
+Ollama is the default provider. Keep `vision.provider: ollama`, set `vision.base_url` to your Ollama server, and set `vision.model` to a vision model: `qwen3.5:9b` (the default), or `qwen3.5:4b` for smaller GPUs.
+
+```yaml title="config.yaml"
+vision:
+  provider: ollama
+  base_url: http://192.0.2.20:11434   # or http://127.0.0.1:11434 if Ollama runs on the same machine
+  model: qwen3.5:9b                   # qwen3.5:4b for smaller GPUs
+```
+
+</Tab>
+<Tab value="LM Studio, oMLX, llama.cpp, vLLM">
+
+Set `provider: openai-compatible`, use the server's `/v1` base URL, and set `model` to the exact model ID it serves. Choose a model that accepts image inputs.
+
+```yaml title="config.yaml"
+vision:
+  provider: openai-compatible
+  base_url: http://192.0.2.20:1234/v1
+  model: your-vision-model
+  # api_key: set-if-required
+```
+
+On a Mac, [MLX-VLM](/docs/hardware/apple-silicon/#mlx-vlm) works the same way. See [Request format](#request-format), [API keys](#api-keys) and [Reasoning models](#reasoning-models) for options these servers may need.
+
+</Tab>
+<Tab value="Built-in (OpenVINO)">
+
+Runs a Qwen3-VL caption model inside Keystone, with no server and no `base_url`. It needs the OpenVINO packages.
+
+```yaml title="config.yaml"
+vision:
+  provider: openvino
+  model: qwen3-vl-4b
+```
+
+See [Built-in OpenVINO model](#openvino) for model sizes, devices and timings.
+
+</Tab>
+<Tab value="OpenAI">
+
+Set `provider: openai`, `base_url: https://api.openai.com/v1`, plus `model` and `api_key`.
+
+```yaml title="config.yaml"
+vision:
+  provider: openai
+  base_url: https://api.openai.com/v1
+  model: your-vision-model
+  api_key: "${MY_VISION_KEY}"   # or set KEYSTONE_VISION_API_KEY
+```
+
+</Tab>
+<Tab value="Anthropic">
+
+Set `provider: anthropic`, `base_url: https://api.anthropic.com/v1`, plus `model` and `api_key`.
+
+```yaml title="config.yaml"
+vision:
+  provider: anthropic
+  base_url: https://api.anthropic.com/v1
+  model: your-vision-model
+  api_key: "${MY_VISION_KEY}"   # or set KEYSTONE_VISION_API_KEY
+```
+
+</Tab>
+<Tab value="Gemini">
+
+Use the Gemini Developer API through its OpenAI-compatible endpoint, and set `GEMINI_API_KEY` in the Keystone service environment. See [Google's OpenAI compatibility guide](https://ai.google.dev/gemini-api/docs/openai).
+
+```yaml title="config.yaml"
+vision:
+  provider: openai-compatible
+  base_url: https://generativelanguage.googleapis.com/v1beta/openai/
+  model: gemini-3.1-flash-lite
+  api_key: "${GEMINI_API_KEY}"
+```
+
+</Tab>
+<Tab value="Off">
+
+To skip descriptions, set `vision.provider: disabled`. Find Anything search and detections still work with no vision server.
+
+```yaml title="config.yaml"
+vision:
+  provider: disabled
+```
+
+</Tab>
+</Tabs>
+
+### Base URL paths [#base-url-paths]
+
+For `openai` and `openai-compatible`, a bare host uses `/v1/chat/completions`. Keystone appends `/chat/completions` to an explicitly configured API path and also accepts the full endpoint URL, so include the full API path for gateways with a prefix. For older proxy configs such as `/proxy`, a 404 triggers a retry at `/proxy/v1/chat/completions`. Set the full API path (such as `/proxy/v1`) to reach that route directly.
+
+## Built-in OpenVINO model [#openvino]
+
+Set `provider: openvino` to run a Qwen3-VL caption model inside Keystone on the same Intel GPU (or CPU) it already uses for detections. There is no server to run and no `base_url`.
+
+It needs the OpenVINO packages, which come with:
+
+- the `-intel` Docker images,
+- the Home Assistant app on amd64,
+- native installs with `KEYSTONE_ACCEL=intel` ([installer options](/docs/install/proxmox-linux/#gpu-acceleration)).
+
+```yaml title="config.yaml"
+vision:
+  provider: openvino
+  model: qwen3-vl-4b      # qwen3-vl-2b (1.8 GB) | qwen3-vl-4b (3.1 GB, default) | qwen3-vl-8b (5.5 GB)
+  # device: GPU           # default: acceleration.openvino_device, falling back to CPU;
+                          # acceleration.enabled: false or cpu_models: [vlm:qwen3-vl-4b] keeps it on CPU
+  # model_dir: ""         # default: <state_dir>/models/vision
+  # auto_download: true   # download the pinned model on first use
+```
+
+- **Device:** `vision.device` accepts `GPU`, `CPU` or `AUTO:GPU,CPU`. Empty (the default) uses `acceleration.openvino_device`, falling back to CPU. `acceleration.enabled: false` or `acceleration.cpu_models: [vlm:qwen3-vl-4b]` keeps it on the CPU.
+- **Download and verification:** The model downloads once, on first start, from a pinned Hugging Face revision. Keystone checks each file against its SHA-256 and keeps it in `<state_dir>/models/vision`. Set `vision.auto_download: false` to require files you place there yourself, or point `model` at a folder exported with `optimum-cli`.
+- **Threading:** Captions run one at a time on their own thread, with a low-priority hint on GPU. An AI Summary request stops a running caption at the next token.
+- **Frame layout:** With `vision.provider: openvino`, the `separate` [frame layout](#frame-layouts) is treated as `strip`.
+- **Dashboard:** The **Vision captions** card shows the model, its device, download progress and any CPU fallback.
+
+### Speed [#openvino-speed]
+
+As a guide, these are times for a 3-frame caption on an Iris Xe laptop GPU (i7-1360P) and on its CPU:
+
+| Model | Size | Iris Xe GPU | CPU |
+| --- | --- | --- | --- |
+| `qwen3-vl-2b` | 1.8 GB | about 5 s | about 9 s |
+| `qwen3-vl-4b` (default) | 3.1 GB | about 8 s | about 14 s |
+| `qwen3-vl-8b` | 5.5 GB | about 12 s | not measured |
+
+Captions share the GPU with detections, and the caption is what slows down when the GPU is busy. Measured on that GPU with CLIP ViT-L/14 (Keystone's per-event model) running in a loop beside captions, CLIP's median stayed at about 100 ms (p95 up to 113 ms, single runs up to about 0.5 s) against 99 ms idle.
+
+## Custom prompt [#custom-prompt]
+
+Set `vision.custom_prompt` to replace the built-in event caption prompt, for example to name local carriers. Start with `DEFAULT_SYSTEM_PROMPT` in [`src/keystone/vlm.py`](https://github.com/seeARMS/keystone/blob/main/src/keystone/vlm.py) or the [example configuration](https://github.com/seeARMS/keystone/blob/main/config.example.yaml).
+
+Keep the compact single-line JSON instruction and its schema and field instructions, from "Return ONLY compact single-line JSON" through the schema, `subjects`, `vehicle_interaction` and `attributes`. Captions and tags depend on those fields even when the backend offers structured output. On-demand AI Summaries use a separate fixed prompt.
+
+The example configuration includes this starting point:
+
+```yaml title="config.yaml"
+vision:
+  custom_prompt: |-
+    Analyze security camera frames. Return ONLY compact single-line JSON (no markdown).
+    Describe the visible action in one sentence. Name local carriers such as
+    Royal Mail or DPD when their markings are visible.
+    Schema: {"description":"<=22 word sentence","tags":["lowercase"],"subjects":["person"|"vehicle"|"animal"|"package"],"animals":["species"],"vehicle_interaction":"none"|"passing"|"occupant","attributes":{}}
+    subjects: classes in description ([] if empty). animals: visible species ([] if none).
+    vehicle_interaction: occupant (drives/sits in/enters/exits), passing (walks/stands near), else none.
+    attributes (vehicle_color, vehicle_make, vehicle_type, clothing, accessories, carrier): omit empty keys.
+```
+
+## Limit descriptions by object type or camera [#object-types-and-cameras]
+
+### Object types [#caption-object-types]
+
+To limit automatic event descriptions to specific detections, set `vision.caption_object_types` or the `KEYSTONE_VISION_CAPTION_OBJECT_TYPES` environment variable:
+
+```yaml title="config.yaml"
+vision:
+  caption_object_types: [person, animal]   # or KEYSTONE_VISION_CAPTION_OBJECT_TYPES=person,animal
+```
+
+- The valid types are `person`, `vehicle`, `animal` and `package`. The default `[]` allows all events.
+- With a nonempty list, an event qualifies when at least one detected type matches. Keystone skips events with no detected type, along with events whose types are all outside the list.
+- Protect callbacks and configured Find Anything indexing continue for skipped events.
+- On-demand AI Summaries remain available, and skipped events add no cross-camera sightings.
+- The `keystone_captions_skipped_total{reason="object_type"}` counter is available at [`/metrics`](/docs/features/dashboard-and-integrations/#metrics).
+
+### Cameras [#allowed-cameras]
+
+To choose which cameras can send frames to the vision provider, set `vision.allowed_cameras` or the `KEYSTONE_VISION_ALLOWED_CAMERAS` environment variable (comma-separated):
+
+```yaml title="config.yaml"
+vision:
+  allowed_cameras: [cam_driveway_gate, cam_front_door]   # or KEYSTONE_VISION_ALLOWED_CAMERAS=cam_driveway_gate,cam_front_door
+```
+
+- Use each camera's Protect ID, the same key `cameras:` entries use. It appears in the camera's Protect URL and as `cam=` in Keystone's event log lines. A camera's MAC address won't match.
+- Matches ignore case, colons and hyphens. The default `[]` allows every camera.
+- The allowlist excludes an unlisted camera's frames from automatic captions and on-demand AI Summaries, and its sightings from cross-camera context. Unlisted cameras keep their configured Find Anything indexing.
+- With an allowlist set, an AI Summary for an unlisted or unidentified camera returns "AI Summary is turned off for this camera in Keystone."
+- The `keystone_captions_skipped_total{reason="camera"}` counter tracks these skips.
+
+<Callout type="warn" title="Turning off AI Summary per camera in Protect">
+
+Keystone continues captioning a camera's events after you turn off AI Summary for that camera in Protect. Use `vision.allowed_cameras` to keep a camera's frames away from the vision provider.
+
+</Callout>
+
+## Busy periods and late captions [#queueing]
+
+`vision.max_concurrency` (default `1`) sets the number of shared vision model slots. During bursts, excess event captions wait in the queue so on-demand AI Summaries can use available vision slots. If all slots are busy and an event caption is running a model request, Keystone cancels that request and retries it with the same inputs once the summary releases the slot. Summaries wait in order for vision capacity.
+
+With vision enabled, Keystone keeps processing video and image event captions past its 120-second window for replying to Protect. Each caption job has up to 10 minutes from the time a worker takes it from the queue. Individual model requests still use `vision.timeout_seconds`. Keystone attempts to send late results to Protect. If Protect rejects one, you can still search its caption in the Keystone dashboard's [activity history](/docs/features/dashboard-and-integrations/#activity-history). Protect must accept the result to index its CLIP embeddings for Find Anything.
+
+To stop spending compute on expired captions, set `vision.process_past_deadline: false` or `KEYSTONE_VISION_PROCESS_PAST_DEADLINE=false`. This restores the 120-second limit from admission, including time spent waiting.
+
+## On-demand AI Summary time limit [#ai-summary-time-limit]
+
+When you request an AI Summary in Protect, Protect sends a `RequestAI` command over the control connection (TCP `7442`) with target `:7968/on_demand_inference` and `timeoutMs: 15000`. Keystone has those 15 seconds to reply, including time spent in the queue, fetching media, waiting for the model and running inference. Automatic event captions get 120 seconds.
+
+To fit the limit, Keystone:
+
+- extracts one frame from the clip, narrowing Protect video exports longer than 6 seconds to a 4-second window (it can also use a still image directly),
+- sends one frame at up to 640 px on its longest side,
+- uses a base budget of up to 100 output tokens. Reasoning models can use the larger `vision.reasoning_max_tokens` budget.
+
+If Keystone misses the deadline, AI Summary fails in Protect even if automatic captions work.
+
+### Check the log [#ai-summary-log]
+
+Request an AI Summary and look for these lines in the Keystone log:
+
+| Log line | Meaning |
+| --- | --- |
+| `On-demand AI Summary event=... cam=... in ...s` | Success |
+| `Job on_demand failed (camera=... event=...): TimeoutError after ...s` | Timeout |
+| `Dropping expired on_demand job` | The job left the queue with 1 second or less left |
+
+These lines break down the time spent in the queue (`queued`), preparing media (`media`), waiting for the model (`vlm_wait`), running inference (`inference`) and sending the reply (`callback`). The success line's `in ...s` measures the time from media preparation through the reply.
+
+### If summaries time out [#ai-summary-fixes]
+
+- Try a smaller or faster vision model.
+- Use the built-in `vision.provider: openvino` on a supported Intel GPU.
+- Set `vision.max_image_side` below `640` to shrink the summary frame.
+- With a reasoning model, keep the reasoning budget small enough for 15 seconds (see [Reasoning models](#reasoning-models)).
+
+## Frame layouts [#frame-layouts]
+
+`vision.frame_layout` controls how Keystone sends an event's frames:
+
+| Layout | What Keystone sends |
+| --- | --- |
+| `separate` (default) | Each frame at up to `vision.max_image_side` (960 px by default). |
+| `strip` | The frames tiled side by side into one image, with tiles up to 512 px wide. Use it with models that accept only one image. |
+| `hybrid` | A strip with tiles up to 448 px wide plus a keyframe sized to fit `vision.max_image_side`. |
+
+With `vision.provider: openvino`, `separate` is treated as `strip`.
+
+For three landscape frames of the same size at the default limits, a strip has about 29% as many pixels as sending the frames separately. This can shorten image processing. The total gain can be small when generating the answer takes most of the time, as it can on a CPU or integrated GPU.
+
+Prefer `separate` for motion-sensitive captions when your model accepts multiple images. The smaller panels in `hybrid` can make motion hard to see, especially for distant subjects. Some models give more weight to the large keyframe and describe a moving vehicle as stationary.
+
+### Close-ups for distant subjects
+
+With the built-in prompt, Keystone can add up to two close-ups of people, vehicles, packages or animals to the same model request. A close-up needs a Protect box at the exact frame time and must add detail at the configured image size. Wide views stay in chronological order so the model can follow movement and count subjects even with multiple tracks. Each close-up repeats part of a labeled frame. When a single track moves consistently across the image, Keystone gives the model its on-screen direction to check against the frames.
+
+For a single tracked animal, Keystone compares the visual answer with any independent CLIP match. A clear view can identify a species even when CLIP has no match. If the evidence is too weak or the identifications conflict, the caption and search tags stay general. For uncertain, conflicting or absent animals, Keystone uses a built-in generic caption in English, Chinese, Dutch, French, German, Italian, Japanese, Korean, Portuguese, Russian or Spanish. Set the language by its English name or two-letter code. For other languages Keystone keeps the tags and leaves this fallback caption blank.
+
+## Camera layout hints [#camera-hints]
+
+You can add optional per-camera layout hints under `cameras:` in `config.yaml` so descriptions know which way is entering vs. exiting, toward vs. away from the house, or which road is the public street. Key each entry by its Protect camera ID, which you can find in the Keystone dashboard or in Protect URLs. See the [example configuration](https://github.com/seeARMS/keystone/blob/main/config.example.yaml) and [`cameras`](/docs/reference/configuration/core/#cameras).
+
+```yaml title="config.yaml"
+cameras:
+  cam_driveway_gate:
+    name: Driveway Gate
+    hint: "Bottom foreground near the gate leads toward the house; top road is the public street. Moving bottom-to-top is exiting; top-to-bottom is entering; moving across the top is driving past on the street."
+  cam_front_yard:
+    name: Front Yard
+    hint: "House is on the left/foreground; uphill driveway at top-center leads away from the house toward the gate."
+```
+
+## Request format (OpenAI-compatible servers) [#request-format]
+
+Keystone sends JPEG images inline. For `openai` and `openai-compatible`, choose a model that accepts image inputs. These options control the rest of the request:
+
+- **Structured output.** `vision.structured_output` defaults to `json_object` (JSON mode). Set `json_schema` if your server supports JSON schemas: Keystone then sends the event schema for captions and a smaller schema for one-line summaries. If your server rejects JSON mode or needs requests without `response_format`, set `none`. An explicit `vision.extra_body.response_format` takes precedence, and `null` omits the field.
+- **Content order.** Set `vision.multimodal_content_order: image-first` if your model captions more accurately when images precede the text. The default is `text-first`. Frames stay in chronological order.
+- **Environment variables.** The corresponding variables are `KEYSTONE_VISION_STRUCTURED_OUTPUT` and `KEYSTONE_VISION_MULTIMODAL_CONTENT_ORDER`.
+- **Extra fields.** `vision.extra_body` adds request fields for `openai` and `openai-compatible` (see [Reasoning models](#reasoning-models)).
+
+```yaml title="config.yaml"
+vision:
+  multimodal_content_order: text-first   # text-first (default) | image-first
+  structured_output: json_object         # json_object (default) | json_schema | none
+  # extra_body:
+  #   response_format: null              # overrides structured_output and omits response_format
+```
+
+## API keys [#api-keys]
+
+If the endpoint requires a key, set `KEYSTONE_VISION_API_KEY` in the service environment, or reference another variable from `config.yaml`:
+
+```yaml title="config.yaml"
+vision:
+  api_key: "${MY_VISION_KEY}"
+```
+
+- For Docker, pass that variable into the Keystone container through Compose `environment` or `env_file`.
+- The vision client resolves the reference at startup and reports a missing or empty variable by name.
+- Local endpoints that accept unauthenticated requests can leave the key blank.
+- After an HTTP 401 or 403, the dashboard shows the backend error and `/api/status` reports `vision.ready: false` with `vision.lastError`. A successful backend request clears the error. Readiness reflects observed requests, without a startup probe.
+
+## Reasoning models [#reasoning-models]
+
+Reasoning models share their output budget between thinking and answering. For faster captions on OpenAI-compatible servers that support it, turn reasoning off with `extra_body`. The supported reasoning controls depend on the server and model.
+
+```yaml title="config.yaml"
+vision:
+  extra_body:
+    reasoning_effort: "none"                          # on servers that support it
+    # chat_template_kwargs: {enable_thinking: false}  # on servers that support this option
+```
+
+To keep reasoning enabled, configure a budget for image prompts. This example gives event captions and on-demand summaries up to 6144 tokens from their first request, including immediately after a restart:
+
+```yaml title="config.yaml"
+vision:
+  reasoning_first: true
+  reasoning_max_tokens: 6144
+```
+
+Choose the budget with both time limits in mind:
+
+- At 57 tokens/s, generating 6144 tokens alone takes about 108 seconds.
+- The default `vision.timeout_seconds` is 75 seconds per backend request.
+- Protect jobs have at most 120 seconds **from admission**, including queue and frame processing time.
+- Protect gives an AI Summary only 15 seconds, so a reasoning budget sized for captions can make [summaries time out](#ai-summary-time-limit).
+
+By default (`reasoning_first: false`) Keystone starts with the caption budget (`vision.max_tokens`). If reasoning exhausts it before a usable answer, Keystone retries once with `vision.reasoning_max_tokens` (default `2048`, `0` disables). Once the backend accepts that budget, subsequent requests for the model start with it. Incomplete JSON raises an error. For OpenAI reasoning models that require `max_completion_tokens` or the default temperature, Keystone adapts when the endpoint requests those parameters.
+
+## Other vision settings [#other-settings]
+
+These `vision` settings have defaults that suit most setups. [`vision`](/docs/reference/configuration/vision-and-search/#vision) lists every key.
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `language` | `""` | Caption and AI Summary language, such as `French`. Empty, `English` or `en` uses the default. Override with `KEYSTONE_VISION_LANGUAGE`. Structured fields stay English. |
+| `keep_alive` | `30m` | How long Ollama keeps the model loaded between events. |
+| `timeout_seconds` | `75` | Time limit for each backend request. |
+| `max_tokens` | `220` | Output budget for a caption. |
+| `num_ctx` | `4096` | Context size requested from Ollama. |
+| `max_image_side` | `960` | Longest side of each frame sent to the model. |
+| `max_frames` | `3` | Most frames sampled per event. |
+| `max_concurrency` | `1` | Shared model slots. AI Summaries can interrupt an event caption's model request, which is then retried. |
+| `cross_camera_context_seconds` | `90` | Share sightings from other cameras within this window (`0` disables). |
+| `cross_camera_min_similarity` | `0.62` | Strong CLIP similarity for a match across cameras. |
+| `cross_camera_relaxed_similarity` | `0.35` | Lower same-class floor for angle and lighting shifts, such as front to rear or outdoor to indoor/IR. |
+| `cross_camera_max_sightings` | `3` | Most sightings from other cameras included in the prompt. |

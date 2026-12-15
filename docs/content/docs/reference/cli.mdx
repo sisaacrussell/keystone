@@ -1,0 +1,492 @@
+---
+title: CLI reference
+description: Every keystone command and flag, with defaults, examples, and how to run the CLI on Docker, Unraid, Home Assistant, Linux and macOS.
+icon: Terminal
+---
+
+The `keystone` command starts the daemon and runs the setup and maintenance tools: config generation, TLS pinning, health checks, cross-VLAN discovery, adoption reset, face gallery checks and macOS service setup.
+
+```text
+keystone [-h] [--version] {run,trust,announce,init,faces,macos,doctor,reset-adoption} ...
+```
+
+| Subcommand | What it does |
+| --- | --- |
+| [`init`](#init) | Generate a starter YAML config file |
+| [`run`](#run) | Start the local AI Key daemon |
+| [`trust`](#trust) | Inspect and optionally pin UniFi Protect TLS certs |
+| [`doctor`](#doctor) | Check Keystone dependencies and network readiness |
+| [`announce`](#announce) | Send a one-shot unicast v1 discovery packet to Protect (for cross-VLAN adoption) |
+| [`reset-adoption`](#reset-adoption) | Clear adoption state, MACs, and device certs while keeping models and history |
+| [`faces`](#faces) | Inspect the known-faces gallery and test recognition |
+| [`macos`](#macos) | Configure Homebrew PostgreSQL and macOS services |
+
+## Global options [#global-options]
+
+| Flag | Description |
+| --- | --- |
+| `-h`, `--help` | Show help for `keystone` or for any subcommand (`keystone reset-adoption --help`). |
+| `--version` | Print the installed version, for example `Keystone 0.1.12`. |
+
+There is no global config flag. Each subcommand that reads a config takes its own `-c` / `--config`.
+
+## Config file and state directory [#config-and-state]
+
+- **Config file:** `-c` / `--config` selects the YAML file. Without it, Keystone uses `KEYSTONE_CONFIG`. With neither, Keystone uses its built-in defaults plus any `KEYSTONE_*` variables. On macOS, `doctor`, `announce` and `reset-adoption` also fall back to the Homebrew config, `$(brew --prefix)/etc/keystone/config.yaml`, when it exists.
+- **Environment overrides:** Every command applies the `KEYSTONE_*` environment variables on top of the file, as the daemon does. Only `keystone run` logs each override. `keystone macos setup` and `keystone macos install-daemons` read the file without environment overrides. See [Environment variables](/docs/reference/configuration/#environment-variables).
+- **State directory:** `KEYSTONE_STATE_DIR` takes precedence over `state_dir` in the config, which defaults to `./state`. `reset-adoption` also accepts `--state-dir`. Installed services set the state directory in their environment, so pass it yourself when you run the CLI by hand (see below).
+
+## Running the CLI on each install [#running-the-cli]
+
+<Tabs items={['Docker Compose', 'Unraid / keystone-aio', 'Home Assistant OS', 'Linux / Proxmox LXC', 'macOS Homebrew', 'Manual Python']}>
+<Tab value="Docker Compose">
+
+The Keystone image's entrypoint is `keystone` (its default command is `run`) and it runs as the image's `keystone` user. The image sets `KEYSTONE_STATE_DIR=/state` and the Compose file sets `KEYSTONE_CONFIG=/config/config.yaml`, so leave out `-c`. Prefix the commands with `sudo` on TrueNAS SCALE.
+
+```bash
+# While Keystone is running (container name: keystone)
+docker exec keystone keystone announce --port <PROTECT_UDP_PORT>
+
+# With Keystone stopped, in a one-off container
+docker compose run --rm keystone reset-adoption --yes
+```
+
+</Tab>
+<Tab value="Unraid / keystone-aio">
+
+Use the `keystone` user when running CLI commands on `keystone-aio`. The Unraid container is named `Keystone`. The image sets `KEYSTONE_CONFIG=/data/config.yaml` and `KEYSTONE_STATE_DIR=/data/state`.
+
+```bash
+docker exec -u keystone Keystone keystone faces list -c /data/config.yaml
+```
+
+Plain `docker exec` runs as root and can leave root-owned state files. On restart, the container gives those state files back to `keystone`.
+
+</Tab>
+<Tab value="Home Assistant OS">
+
+Running `keystone` directly in a Home Assistant terminal returns `unknown command`, because the terminal shell runs in its own container. Open the **Advanced SSH & Web Terminal** community app (the basic Terminal & SSH app does not expose `docker`) with **Protection mode** turned **Off** on its **Info** tab, and restart that terminal app after toggling Protection mode. Then run the command inside Keystone's container:
+
+```bash
+container=$(docker ps --filter name=keystone --format '{{.Names}}')
+echo "$container"   # confirm one container name, e.g. addon_b38078ff_keystone
+docker exec "$container" keystone announce --port <PROTECT_UDP_PORT>
+```
+
+The container's `keystone` wrapper inherits your **Configuration** options (`controller_ip`, `ai_port`, etc.) and drops to the `keystone` user automatically. On app version `0.1.10` and earlier, pass `-u keystone -e KEYSTONE_CONTROLLER_HOST=192.0.2.10`, plus `-e KEYSTONE_AIPORT_ENABLED=true` when AI Port is on, before `"$container"`, because `docker exec` did not inherit the UI options. Turn **Protection mode** back **On** when you are done. See [Adopting across VLANs](/docs/install/home-assistant/#adopting-across-vlans).
+
+</Tab>
+<Tab value="Linux / Proxmox LXC">
+
+The installer puts the CLI at `/opt/keystone/venv/bin/keystone`. The systemd service gets its config path and state directory from its unit (`KEYSTONE_CONFIG=/etc/keystone/config.yaml`, `KEYSTONE_STATE_DIR=/var/lib/keystone`), so pass both when you run the CLI as root:
+
+```bash
+KEYSTONE_STATE_DIR=/var/lib/keystone /opt/keystone/venv/bin/keystone announce -c /etc/keystone/config.yaml --port <PROTECT_UDP_PORT>
+```
+
+`reset-adoption` takes the state directory as a flag instead: `--state-dir /var/lib/keystone`.
+
+</Tab>
+<Tab value="macOS Homebrew">
+
+Homebrew puts `keystone` on your `PATH`. Run commands as the Homebrew owner. `doctor`, `announce` and `reset-adoption` default to `$(brew --prefix)/etc/keystone/config.yaml`. Pass `-c` for `run`, `trust` and `faces`.
+
+```bash
+keystone doctor
+keystone announce -c "$(brew --prefix)/etc/keystone/config.yaml" --port <PROTECT_UDP_PORT>
+sudo "$(brew --prefix)/bin/keystone" macos install-daemons
+```
+
+</Tab>
+<Tab value="Manual Python">
+
+Activate the virtual environment you installed Keystone into and pass your config file:
+
+```bash
+source .venv/bin/activate
+keystone doctor -c config.yaml
+```
+
+</Tab>
+</Tabs>
+
+## init [#init]
+
+Writes a starter YAML config file. It refuses to overwrite an existing file unless you pass `--force`, and prints `Wrote starter config to <path>`.
+
+```text
+keystone init [-o OUTPUT] [--controller CONTROLLER] [--ollama OLLAMA] [--model MODEL] [--force]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-o`, `--output` | `config.yaml` | Output path |
+| `--controller` | `192.168.1.1` | UniFi Protect IP/host (`controller.host`) |
+| `--ollama` | `http://127.0.0.1:11434` | Ollama base URL (`vision.base_url`) |
+| `--model` | `qwen3.5:9b` | Vision model name (`vision.model`) |
+| `--force` | off | Overwrite existing file |
+
+Example from a [manual install](/docs/install/manual-python/):
+
+```bash
+keystone init --controller 192.0.2.10 --ollama http://192.0.2.20:11434 --model qwen3.5:9b
+```
+
+That command writes:
+
+```yaml title="config.yaml"
+state_dir: ./state
+log_level: INFO
+controller:
+  host: 192.0.2.10
+  control_port: 7442
+  search_port: 7443
+  media_port: 7444
+  control_profile: device-service
+  auto_pin_tls: true
+device:
+  hostname: keystone
+  mgmt_port: 8080
+  discovery_enabled: true
+  username: ubnt
+  password: ubnt
+vision:
+  provider: ollama
+  base_url: http://192.0.2.20:11434
+  model: qwen3.5:9b
+  keep_alive: 30m
+  max_frames: 3
+  max_image_side: 960
+embeddings:
+  enabled: true
+  backend: clip
+  auto_download: true
+  threads: 4
+  retroactive_processing: false
+notifier:
+  webhook_url: ''
+web:
+  enabled: true
+  port: 8088
+```
+
+For every other setting, see the [configuration reference](/docs/reference/configuration/) or start from [config.example.yaml](https://github.com/seeARMS/keystone/blob/main/config.example.yaml).
+
+## run [#run]
+
+Starts the Keystone daemon: the virtual AI Key, the virtual AI Port when `aiport.enabled: true`, discovery and the status dashboard. Installed services run this command: the `keystone` Docker image uses it as its default command, and the Linux systemd unit runs `/opt/keystone/venv/bin/keystone run`.
+
+```text
+keystone run [-c CONFIG]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-c`, `--config` | `KEYSTONE_CONFIG`, else built-in defaults | Path to YAML config file |
+
+- At startup, `run` logs a warning for each unknown YAML key and one line for each `KEYSTONE_*` variable that changes a setting, such as `controller.host=192.0.2.10 from KEYSTONE_CONTROLLER_HOST (config.yaml: 192.168.1.1)`. Secrets are logged as `***`.
+- `SIGINT` and `SIGTERM` stop it cleanly. A deliberate stop or restart clears the GPU-loss history, so the next start tries the GPU again.
+- If the GPU context is lost, Keystone exits with code `75` so systemd `Restart=on-failure` or the Docker restart policy restarts it (see [`acceleration.restart_on_gpu_loss`](/docs/reference/configuration/models-and-hardware/#acceleration)).
+- On macOS, Keystone holds an idle-sleep assertion while running. `KEYSTONE_MACOS_PREVENT_SLEEP=false` opts out.
+
+Examples from the README:
+
+```bash
+# Manual Python install
+keystone run -c config.yaml
+
+# macOS, in the foreground (for example with the PF redirect for AI Port development)
+keystone run -c "$(brew --prefix)/etc/keystone/config.yaml"
+```
+
+## trust [#trust]
+
+Fetches the TLS certificate of each Protect channel Keystone uses and prints its SHA-256 fingerprint as `control (192.0.2.10:7442) SHA-256: ...`. With `--pin` it saves each fingerprint to `<state_dir>/controller-<channel>.sha256`, so the daemon trusts exactly that certificate. By default Keystone pins on first use instead (`controller.auto_pin_tls: true`).
+
+```text
+keystone trust [-c CONFIG] [--pin] [--control-fingerprint SHA256] [--search-fingerprint SHA256] [--api-fingerprint SHA256]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-c`, `--config` | `KEYSTONE_CONFIG`, else built-in defaults | Path to YAML config file |
+| `--pin` | off | Save fetched fingerprints to `state_dir` |
+| `--control-fingerprint` | `controller.control_fingerprint` | Expected control/media SHA-256 |
+| `--search-fingerprint` | `controller.search_fingerprint` | Expected search port SHA-256 |
+| `--api-fingerprint` | `controller.api_fingerprint` | Expected Protect integration API SHA-256 |
+
+Channels checked:
+
+- `control` on `controller.control_port` (`7442`, also covering media) always.
+- `search` on `controller.search_port` (`7443`) when the AI Key and `embeddings` are enabled, or when you pass `--search-fingerprint`.
+- `api` on TCP `443` when `controller.api_key` or an API fingerprint is set.
+
+When an expected fingerprint is given and the certificate differs, `trust` prints `ERROR: <channel> fingerprint mismatch! Expected ..., got ...` and exits with status `1` before pinning that channel.
+
+```bash
+# Pin all channels after a manual install
+keystone trust -c config.yaml --pin
+
+# Verify the control certificate against an independently verified fingerprint, then pin
+keystone trust -c config.yaml --pin --control-fingerprint <SHA256>
+```
+
+## doctor [#doctor]
+
+Runs read-only checks of the local install and its configured dependencies. It prints one line per check with `OK`, `FAIL`, `INFO` or `WARN`, and exits with status `1` if any `OK`/`FAIL` check fails.
+
+```text
+keystone doctor [-c CONFIG]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-c`, `--config` | `KEYSTONE_CONFIG`; on macOS the Homebrew config; else built-in defaults | Path to YAML config file |
+
+What it checks:
+
+- **FFmpeg:** the configured FFmpeg executable runs.
+- **Hardware acceleration:** `/dev/dri` render nodes with vendor, path, read/write access and GID; AMD ROCm (`/dev/kfd`) and NVIDIA device files; whether video decode uses VA-API, VideoToolbox or software; the available ONNX Runtime providers; OpenVINO devices (when `acceleration.provider` is `auto` or `openvino`); and driver hints as `WARN` lines. Use it for local device permissions and driver diagnostics.
+- **PostgreSQL** (AI Key with `device.sync_postgres_password: true`): the `psql` executable, TLS 1.2 or newer, that the configured login can rotate the Protect login (in a transaction that is rolled back), and that the database has `vector`, `pg_trgm` and `intarray`. In `keystone-aio` external mode (`KEYSTONE_POSTGRES_HOST` set) it checks the external server. Without password sync it prints `PostgreSQL password sync disabled`; with the AI Key off it prints `AI Key disabled (AI-Port-only mode)`.
+- **Protect reachability:** TCP connections to `controller.host` on the control (`7442`), search (`7443`, AI Key with `embeddings` on) and media (`7444`) ports.
+- **Vision:** the Ollama API when `vision.provider: ollama`. With `vision.provider: openvino`, that OpenVINO GenAI is installed and the local model is on disk or will download on first use.
+- **Listeners:** whether the AI Key management port, the AI Port port, UDP discovery and the dashboard port can be bound. A port that a running Keystone already holds reports as unavailable or in use. It warns when `aiport.mgmt_port` is not `443`, because UniFi Protect hardcodes TCP `443` for adoption unless redirected.
+- **UDP discovery counters** (needs the dashboard enabled): datagrams received, reply attempts, direct unicast announces and socket errors since startup, read from the running daemon. It warns when nothing was answered and a device is still unadopted.
+- **macOS:** power settings (`pmset -g custom`) and the application firewall state.
+
+On macOS, run `keystone doctor` after setup and again after opening **UniFi Devices** in Protect. If you rely on inbound discovery and the reply count stays at zero, run `sudo tcpdump -ni en0 udp port 10001` during discovery (substitute your LAN interface) to see whether console probes reach the Mac. Use `sudo lsof -nP -iUDP:10001` to identify other listeners such as a discovery relay. See [macOS Local Network privacy](/docs/install/macos/#local-network-privacy).
+
+```bash
+keystone doctor
+```
+
+## announce [#announce]
+
+Sends a one-shot unicast Ubiquiti v1 discovery packet to Protect, so a Protect console on another VLAN can see an unadopted Keystone without a UDP `10001` relay. Keystone must have started at least once, because `announce` reads the persisted MAC from `<state_dir>/device-state.json` (and `<state_dir>/aiport/device-state.json` for the AI Port). When `aiport.enabled: true`, the same announce covers both the AI Key and the AI Port.
+
+```text
+keystone announce [-c CONFIG] [--host HOST] [--port PORT] [--target {all,aikey,aiport}]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-c`, `--config` | `KEYSTONE_CONFIG`; on macOS the Homebrew config; else built-in defaults | Path to YAML config file |
+| `--host` | `controller.host` | Override `controller.host` IP/hostname |
+| `--port` | `device.discovery_controller_port` | Protect's UDP discovery port (on the console: `ss -ulpn \| grep unifi-protect`) |
+| `--target` | `all` | Which enabled device(s) to announce: `all`, `aikey` or `aiport` |
+
+To find the port, SSH into your Protect console and run `ss -ulpn | grep unifi-protect`. Use the non-loopback UDP port in the local address column (for example `*:54321` → `54321`). The port changes if `unifi-protect` restarts. Allow UDP from Keystone to Protect on that port.
+
+For each device, `announce` prints a line such as `Sent v1 discovery announce for keystone (UP-AI-KEY, MAC=..., IP=..., adopted=False) to 192.0.2.10:54321`. Check that it shows your Protect console's IP and UDP port. It exits with status `1` when no port is set, when the requested target is disabled in config, or when no persisted MAC exists yet (`Start Keystone first so it generates its identity and listens for adoption.`).
+
+```bash
+# Docker Compose (prefix with sudo on TrueNAS SCALE)
+docker exec keystone keystone announce --port <PROTECT_UDP_PORT>
+
+# Unraid (keystone-aio)
+docker exec -u keystone Keystone keystone announce --port <PROTECT_UDP_PORT>
+
+# Home Assistant OS (including HA Green), in Advanced SSH & Web Terminal with Protection mode off
+container=$(docker ps --filter name=keystone --format '{{.Names}}')
+docker exec "$container" keystone announce --port <PROTECT_UDP_PORT>
+
+# Linux / Proxmox LXC (systemd)
+KEYSTONE_STATE_DIR=/var/lib/keystone /opt/keystone/venv/bin/keystone announce -c /etc/keystone/config.yaml --port <PROTECT_UDP_PORT>
+
+# macOS Homebrew
+keystone announce -c "$(brew --prefix)/etc/keystone/config.yaml" --port <PROTECT_UDP_PORT>
+
+# Manual Python install
+keystone announce -c config.yaml --port <PROTECT_UDP_PORT>
+```
+
+Instead of `announce`, you can set [`device.discovery_controller_port`](/docs/reference/configuration/core/#device) and restart Keystone. It then sends periodic unicast discovery packets while unadopted. See [Adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vlans).
+
+## reset-adoption [#reset-adoption]
+
+Clears a virtual device's adoption state so Protect can adopt it as a new device. Use it when Protect flags a virtual device as *"Connected to another console"* or *"Reassign this device"* with no Forget/Remove button, for example after recreating a container or migrating consoles. It keeps downloaded models, your face gallery and activity history. Stop Keystone first.
+
+```text
+keystone reset-adoption [-c CONFIG] [--state-dir STATE_DIR] [--target {all,aikey,aiport}] [--keep-tls-pins] [--dry-run] [-y]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-c`, `--config` | `KEYSTONE_CONFIG`; on macOS the Homebrew config; else built-in defaults | Path to YAML config file |
+| `--state-dir` | `KEYSTONE_STATE_DIR`, else `state_dir` from the config, else `./state` | Override state directory path |
+| `--target` | `all` | Which virtual device(s) to reset: `all`, `aikey` or `aiport` |
+| `--keep-tls-pins` | off | Keep pinned Protect controller TLS fingerprints (always kept for single-device resets) |
+| `--dry-run` | off | List files that would be removed without modifying anything |
+| `-y`, `--yes` | off | Skip interactive confirmation prompt |
+
+Files it removes:
+
+| Target | Files |
+| --- | --- |
+| `aikey` (and `all`) | `device-state.json`, `device-state.tmp`, `device.crt`, `device.key` in the state directory |
+| `aiport` (and `all`) | The same four files in `<state_dir>/aiport` |
+| `all` without `--keep-tls-pins` | `controller-control.sha256`, `controller-control.pem`, `controller-search.sha256`, `controller-search.pem`, `controller-api.sha256`, `controller-api.pem` |
+
+- Without `--yes`, it lists the files and asks `Proceed? [y/N]:`. In a non-interactive shell it exits with status `1` and asks for `--yes` or `--dry-run`.
+- It refuses to modify a symlinked state directory, `aiport` directory or state file.
+- If `device.mac` or `aiport.mac` is set in the config, it warns that the MAC stays pinned. Clear or change it if you need a fresh MAC.
+- If `controller.auto_pin_tls` is `false` and a needed fingerprint is not configured, it tells you to run `keystone trust --pin` before starting Keystone.
+- When done, it prints the next steps: start Keystone (if it was still running, stop and restart it now) to generate fresh MAC(s) and certificate(s), re-adopt in **UniFi Protect → UniFi Devices** (with `ubnt` / `ubnt` unless you configured other enrollment credentials), and, if Protect still shows the old cached MAC card, hard-refresh your browser and restart UniFi Protect to clear its stale discovery entry.
+
+<Tabs items={['Docker Compose', 'Linux / Proxmox LXC', 'macOS LaunchDaemons']}>
+<Tab value="Docker Compose">
+
+```bash
+# Prefix with sudo on TrueNAS SCALE
+docker compose stop keystone
+docker compose run --rm keystone reset-adoption --yes
+docker compose up -d
+```
+
+</Tab>
+<Tab value="Linux / Proxmox LXC">
+
+```bash
+systemctl stop keystone
+/opt/keystone/venv/bin/keystone reset-adoption -c /etc/keystone/config.yaml --state-dir /var/lib/keystone --yes
+systemctl start keystone
+```
+
+</Tab>
+<Tab value="macOS LaunchDaemons">
+
+```bash
+plist=/Library/LaunchDaemons/com.seearms.keystone.plist
+config=$(/usr/bin/plutil -extract ProgramArguments.3 raw "$plist") &&
+  sudo launchctl bootout system/com.seearms.keystone &&
+  env -u KEYSTONE_STATE_DIR keystone reset-adoption -c "$config"
+sudo launchctl bootstrap system "$plist"
+```
+
+</Tab>
+</Tabs>
+
+Pass `--target aikey` or `--target aiport` to reset only one virtual device, or `--dry-run` to preview which files will be removed. See [Resetting adoption](/docs/after-adoption/#resetting-adoption).
+
+## faces [#faces]
+
+Inspects the local known-faces gallery (`<state_dir>/faces/<Person Name>/` by default, set by `faces.gallery_dir`) and tests recognition on your own images and clips. All three commands load the face models configured under [`faces`](/docs/reference/configuration/models-and-hardware/#faces). See [Face gallery](/docs/features/face-recognition/#face-gallery).
+
+```text
+keystone faces list [-c CONFIG] [--json]
+keystone faces sync [-c CONFIG] [--json] [--force]
+keystone faces test [-c CONFIG] [--json] [--fps FPS] [--max-frames MAX_FRAMES] paths [paths ...]
+```
+
+### faces list [#faces-list]
+
+Shows gallery people, reference counts and similarity diagnostics. It syncs the gallery first, then prints the gallery path and model, each person's reference count with their mean and minimum similarity to their own centroid and their weakest photo, any rejected files with the reason, and the closest identity pairs (max template / centroid cosine) to spot look-alikes and mislabeled photos.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-c`, `--config` | `KEYSTONE_CONFIG`, else built-in defaults | Path to YAML config file |
+| `--json` | off | Emit JSON |
+
+### faces sync [#faces-sync]
+
+Re-scans the gallery and refreshes the embedding cache, then prints the same report as `list`. Keystone also syncs the folder automatically when files change.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-c`, `--config` | `KEYSTONE_CONFIG`, else built-in defaults | Path to YAML config file |
+| `--json` | off | Emit JSON |
+| `--force` | off | Ignore the cache and re-embed all |
+
+### faces test [#faces-test]
+
+Detects and matches faces in images or video files. Videos (`.mp4`, `.mov`, `.mkv`, `.avi`, `.webm`, `.ts`) are sampled with FFmpeg; other files are read as images (`.jpg`, `.png`, `.webp`). For each face it prints the file, time, face size, detector score, sharpness and yaw, then `MATCH <name> (<similarity>, margin <margin>)` or `no match (<reason>)` with the top three scores. It prints `No faces detected.` when it finds none. It has no camera selector and skips per-camera [`cameras.<camera-id>.face_scan_rotations`](/docs/reference/configuration/core/#cameras).
+
+| Argument / flag | Default | Description |
+| --- | --- | --- |
+| `paths` | required | Image (`.jpg`/`.png`/`.webp`) or video (`.mp4`) files |
+| `-c`, `--config` | `KEYSTONE_CONFIG`, else built-in defaults | Path to YAML config file |
+| `--json` | off | Emit JSON |
+| `--fps` | `2.0` | Video sampling rate |
+| `--max-frames` | `60` | Max frames per video |
+
+Examples from the README:
+
+```bash
+keystone faces list -c config.yaml                    # people, photo counts, look-alike check
+keystone faces sync -c config.yaml --force            # re-embed the whole gallery
+keystone faces test -c config.yaml frame.jpg clip.mp4 # test matches and scores
+```
+
+On `keystone-aio`, run them as the `keystone` user:
+
+```bash
+docker exec -u keystone Keystone keystone faces list -c /data/config.yaml
+```
+
+## macos [#macos]
+
+Sets up Keystone and Homebrew PostgreSQL on macOS and switches between `brew services` and system LaunchDaemons. Available only on macOS. `setup` runs as the Homebrew owner without `sudo`; `install-daemons` and `uninstall-daemons` need `sudo`. See [macOS install](/docs/install/macos/).
+
+```text
+keystone macos setup [-c CONFIG] [--controller CONTROLLER] [--ollama OLLAMA] [--non-interactive]
+keystone macos install-daemons [-c CONFIG] [--with-ollama] [--configure-power]
+keystone macos uninstall-daemons
+```
+
+### macos setup [#macos-setup]
+
+Configures Keystone and Homebrew PostgreSQL.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-c`, `--config` | `$(brew --prefix)/etc/keystone/config.yaml` | Config file to create or update |
+| `--controller` | `controller.host` from the config, else prompt | Protect IPv4 address |
+| `--ollama` | see below | Ollama base URL, or `disabled` |
+| `--non-interactive` | off | Never prompt. Setup fails without a Protect address and disables descriptions when no Ollama URL is given or found. |
+
+What `setup` does:
+
+- Sets `controller.host` to the Protect IPv4 address. It must be a LAN address (not loopback, unspecified or multicast). If the controller moves, rerun setup with the new address.
+- When you pass `--ollama` or the config has no `vision` section: uses the given URL, or `http://127.0.0.1:11434` if an Ollama server answers there, or asks (blank disables descriptions). The URL must start with `http://` or `https://`. `disabled` or a blank answer sets `vision.provider: disabled`; otherwise it sets `vision.provider: ollama` and `vision.base_url`.
+- Selects an initialized Homebrew cluster with `pgvector` (or a compatible cluster already serving port `5432`), sets `device.sync_postgres_password: true`, `device.postgres_admin_url` and `device.psql_path`, and restricts Protect's PostgreSQL login to the controller's IPv4 address plus any `controller.trusted_peers`.
+- Sets `state_dir` to `$(brew --prefix)/var/lib/keystone` if unset (it must be absolute) and writes `acceleration.ffmpeg_hwaccel: none` for new setups. Change it to `auto` to opt in to VideoToolbox decode.
+- Validates the result through the normal config loader before changing PostgreSQL, writes the config with mode `0640`, then prints the next steps: `sudo keystone macos install-daemons`, a foreground test command, the dashboard port, the log directory and `keystone doctor`.
+
+Rerun `keystone macos setup` once after upgrading from an older release so the PostgreSQL runtime role's grant is tightened to its least-privilege form.
+
+```bash
+keystone macos setup
+keystone macos setup --non-interactive --controller 192.0.2.10 --ollama disabled
+```
+
+### macos install-daemons [#macos-install-daemons]
+
+Installs system LaunchDaemons that run Keystone and PostgreSQL as the non-root Homebrew owner, for startup before login and to bind the virtual AI Port on TCP `443`. System LaunchDaemons have automatic Local Network access for UDP discovery.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-c`, `--config` | `$(brew --prefix)/etc/keystone/config.yaml` | Config file the Keystone job runs with |
+| `--with-ollama` | off | Also run `ollama serve` as a LaunchDaemon for headless startup |
+| `--configure-power` | off | Run `pmset -a sleep 0 autorestart 1 womp 1` for a dedicated headless Mac |
+
+- Writes `com.seearms.keystone`, `com.seearms.keystone.postgres` and, with `--with-ollama`, `com.seearms.keystone.ollama` to `/Library/LaunchDaemons`. Each job starts at load and is kept alive. Logs go to `$(brew --prefix)/var/log/keystone`.
+- When `aiport.enabled: true` and `aiport.mgmt_port: 443`, `launchd` hands TCP `443` to Keystone, bound to `aiport.bind_host` (or `device.bind_host`).
+- Stops the `brew services` jobs for Keystone, the selected PostgreSQL formula and (with `--with-ollama`) Ollama, and removes their LaunchAgent plists. If anything fails, it restores the previous jobs.
+- Requires `keystone macos setup` first, Homebrew and PostgreSQL owned by the same non-root user, and the AI Key enabled. For a standalone AI Port on macOS, use a dedicated launchd plist or the PF redirect. If you started the PostgreSQL cluster manually with `pg_ctl`, stop it first; the command tells you the `pg_ctl ... stop` line to run.
+- Without `--configure-power` it prints the optional command `sudo pmset -a sleep 0 autorestart 1 womp 1`.
+
+Rerun it with the same flags after upgrading Keystone (`brew upgrade keystone`) or changing AI Port port or enablement. Add `-c /path/to/config.yaml` for a custom config.
+
+```bash
+sudo "$(brew --prefix)/bin/keystone" macos install-daemons
+```
+
+### macos uninstall-daemons [#macos-uninstall-daemons]
+
+Stops and removes the Keystone, PostgreSQL and optional Ollama LaunchDaemons that `install-daemons` created. Configuration, database and state are preserved. It takes no flags. If you passed `--configure-power` to `install-daemons`, restore your sleep settings with `pmset` or in System Settings.
+
+```bash
+sudo "$(brew --prefix)/bin/keystone" macos uninstall-daemons
+```
+
+See [Removing Keystone](/docs/after-adoption/#removing-keystone) to uninstall Keystone completely.

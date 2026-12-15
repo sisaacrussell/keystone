@@ -1,0 +1,304 @@
+---
+title: Third-party cameras (virtual AI Port & Nest)
+description: Pair ONVIF, older UniFi and Nest cameras with Keystone's virtual AI Port for native Protect smart detections, motion events, audio alarms and more.
+icon: Camera
+---
+
+Keystone's virtual AI Port gives cameras that can't detect anything themselves Protect's own smart detections. Pair up to **10 HD** ONVIF cameras (Reolink, Amcrest, or Nest via Scrypted) or older UniFi cameras without smart detections, such as the G3 series, and they get native person, vehicle, animal, package and audio detections, plus custom zones, line crossing and loitering, all inside Protect. Ubiquiti's own AI Port takes three HD cameras. In Protect, Keystone's AI Port appears as `UP AI PORT X`.
+
+Paired cameras get, with alerts, timeline events and search:
+
+- people, vehicles, animals and packages,
+- faces ([face recognition](/docs/features/face-recognition/)) and license plates ([license plate recognition](/docs/features/license-plates/)),
+- line crossing and loitering, in zones you draw in Protect,
+- all 9 [Smart Audio alarms](/docs/features/speech-and-audio/#smart-audio) on cameras with a microphone,
+- event descriptions and speech transcripts, like your UniFi cameras.
+
+Keystone runs the detections with YOLOX on the CPU, and only while there's motion. Seven 1080p cameras use about 6% of an Intel Core Ultra 5. See [Cameras](/docs/cameras/) for which cameras work.
+
+## Requirements [#requirements]
+
+- **ONVIF.** Protect only adds third-party cameras that speak ONVIF. Reolink and Amcrest cameras are known to work. For Nest and other cloud cameras, see [Nest](#nest).
+- **H.264 video.** Set the camera's main stream and sub-stream to **H.264 (AVC)** if the camera supports it. Keystone copies native H.264 directly to Protect for live view and recordings, with no transcoding delay. For H.265 (HEVC) streams, Keystone can [re-encode the video to H.264 using VA-API](/docs/hardware/intel/#va-api-transcoding). Transcoding many 2K or 4K streams can saturate a single Intel Quick Sync engine. If the H.265 main relay fails or transcoding is unavailable, High live view and recordings stop, and without an H.264 sub-stream Protect's live view only refreshes static snapshots. Detections can still work through direct RTSP analysis.
+- **A main stream no larger than 3840 × 2160.** Protect pairs a camera with an AI Port only if its main stream is at most 3840 pixels wide and 2160 pixels tall. It checks each side separately, so it refuses a 4096×1840 panoramic camera even though that camera has fewer pixels than 4K. Protect sets this limit for every AI Port, including Ubiquiti's own, and Keystone can't change it. Lower the camera's main-stream resolution to pair it.
+- **TCP port 443.** Protect always adopts an AI Port on TCP `443`. Move conflicting host services off `443` or give the AI Port a [dedicated LAN IP](#multiple-ai-ports).
+
+## Enable the AI Port [#enable-the-ai-port]
+
+<Steps>
+<Step>
+
+### Turn on the AI Port
+
+```yaml title="config.yaml"
+aiport:
+  enabled: true
+```
+
+In the Home Assistant app, use the **AI Port** [feature switch](/docs/install/home-assistant/#feature-switches) (on by default) instead.
+
+</Step>
+<Step>
+
+### Restart Keystone and adopt the AI Port
+
+Restart Keystone, then adopt the discovered **AI Port** in **UniFi Protect → UniFi Devices**.
+
+</Step>
+<Step>
+
+### Pair cameras
+
+Pair your ONVIF cameras (or older UniFi cameras without smart detections) to the AI Port.
+
+Protect limits pairing by stream resolution. For one virtual AI Port (`UP AI PORT X`), plan for up to 10 cameras at 1080p, about 3 at 2K, or about 2 at 4K. For more, see [Scaling beyond one AI Port](#multiple-ai-ports).
+
+</Step>
+<Step>
+
+### Choose detections
+
+Enable the smart detections you want on each camera. Package detection and all 9 Protect Smart Audio alarms load automatically only when you enable them in Protect.
+
+</Step>
+</Steps>
+
+## Camera motion events [#camera-motion-events]
+
+Frame-based detection is the default. To use a paired ONVIF camera's own start and end signals instead, set `aiport.camera_motion_events: auto` and restart Keystone.
+
+```yaml title="config.yaml"
+aiport:
+  camera_motion_events: auto
+```
+
+Automatic discovery verifies the paired MAC and a single video input before subscribing. Keystone switches to the alarm on its first **active** notification. Cameras that only report idle keep normal frame-based detection.
+
+### Between alarms [#between-alarms]
+
+After a clear, Keystone finishes outstanding events and package follow-up scans, then parks the JPEG decoder. The recording relay stays connected. A new alarm wakes analysis at `aiport.detect_fps`. While a subscribed alarm is quiet, Keystone checks a frame about once a minute and follows any object it starts tracking. Short activity between these checks still needs a timely alarm.
+
+The relay buffers four seconds of compressed H.264 and the preceding keyframe, capped at 4 MiB per selected camera. If a cloud bridge delivers an alarm after those frames have been evicted, a brief passage can be missed. Idle snapshot requests can use a recent recording keyframe. The experimental RTCP [camera clock](#camera-clock) uses continuous sampling from the shared reader.
+
+### Events in Protect [#motion-events-in-protect]
+
+One camera motion interval can group several classified objects and their snapshots into a single smart event. With no classified object, Keystone can deliver ordinary motion if Protect enables a full-frame motion zone. The event includes a centered square scene thumbnail and a full-view JPEG when an appropriate camera sample is available. Protect applies its recording padding for the event type. Ordinary events also honor its minimum trigger duration and confirmation delays.
+
+### Discovery and verification [#motion-discovery]
+
+- Camera discovery uses directed and link-local WS-Discovery probes for both the `tds:Device` and `dn:NetworkVideoTransmitter` types.
+- Keystone matches the paired MAC against an advertised scope or a readable network interface on the paired RTSP host.
+- A bridge such as Scrypted's ONVIF Rebroadcast can answer for the paired host from its own address. Keystone ignores the MAC scope in such a reply and reads the host's network interface instead.
+- A verified camera can challenge for HTTP Digest or WS-Security using the paired stream login. Protect's UniFi restream tokens stay on the video path.
+- Keystone remembers a proven alarm across restarts. After reconnecting or losing the motion property, it uses frame motion at the configured sample rate until the current subscription reports an active or idle level. It also uses frames during discovery and when credentials are unavailable.
+- Some cameras omit the optional MAC scope and require authentication to read their network interfaces. Automatic discovery falls back to frame motion when it cannot verify the device and one video input. For those, map the Events address explicitly (see [Trusted Events addresses](#onvif-motion-sources)).
+
+The status API exposes `motionSource`, `motionSubscription` and `detectorFrames` for each camera.
+
+### Forget saved choices [#forget-motion-choices]
+
+To forget one camera's saved choice, unpair it from the AI Port in Protect. Pair it again to verify its alarm afresh. To clear all saved choices and use frame motion throughout, set `aiport.camera_motion_events: "off"` (or `false`) and restart Keystone.
+
+### Scrypted and Nest motion [#scrypted-motion]
+
+Scrypted's ONVIF Rebroadcast raises the motion alarm only when its camera plugin reports motion. A Nest camera reports motion only when Google sends its motion events, which depends on the camera's event settings in the Google Home app. Person events alone don't raise the alarm.
+
+### Trusted Events addresses [#onvif-motion-sources]
+
+The trusted Events address supports explicitly mapped sources. Key each entry by the paired camera's MAC address:
+
+```yaml title="config.yaml"
+aiport:
+  camera_motion_events: auto
+  onvif_motion_sources:
+    "00:00:5e:00:53:01":
+      events_url: "https://192.0.2.10/onvif/events"
+      # username: motion-reader
+      # password_env: CAMERA_ONVIF_PASSWORD
+      # source_token: VideoSource_1
+```
+
+- The Events service can return a PullPoint on another port of the same scheme and host. Keystone answers that port's own HTTP Digest challenge or sends a WS-Security UsernameToken after a SOAP authentication fault.
+- On a multi-input encoder, set the source token (`source_token`) for the paired input.
+- Keystone prefers the camera-wide motion alarm and releases control if separate inputs or rules report independent states on the selected topic.
+
+## Nest and other cloud cameras [#nest]
+
+Protect only adds third-party cameras that speak ONVIF. Use [Scrypted](https://scrypted.app) (with its Google Device Access and ONVIF plugins) to expose each Nest camera to Protect as an ONVIF camera, then pair it with Keystone's AI Port like any other third-party camera. UniFi and ONVIF cameras don't need Scrypted.
+
+For [camera motion events](#camera-motion-events) on Nest cameras, see [Scrypted and Nest motion](#scrypted-motion).
+
+## Scaling beyond one AI Port [#multiple-ai-ports]
+
+Protect limits how many cameras pair with one AI Port by [stream resolution](#enable-the-ai-port) and requires TCP `443` per AI Port. To add more virtual AI Ports, or to keep the AI Port off a NAS web UI's port `443`, run lightweight **AI-Port-only** instances (`device.enabled: false` / `KEYSTONE_DEVICE_ENABLED=false`) on separate LAN IPs.
+
+**No extra PostgreSQL, AI Key or CLIP RAM.** Setting `KEYSTONE_DEVICE_ENABLED=false` disables the virtual AI Key, search database sync, CLIP embeddings and VLM worker on the extra container, so it only runs the virtual AI Port (about 0.5 GB RAM, plus optional `KEYSTONE_FACES_ENABLED` / `KEYSTONE_LPR_ENABLED`). Your primary Keystone AI Key still handles Find Anything search and event descriptions for every camera on the console.
+
+There are two ways to give each extra AI Port its own IP, below. To run your main Keystone on its own IP (macvlan, Multus or a Kubernetes `LoadBalancer`), see [Kubernetes and dedicated IPs](/docs/networking/kubernetes-and-dedicated-ips/).
+
+### Docker macvlan (recommended) [#macvlan]
+
+Use [`docker-compose.aiport.yml`](https://github.com/seeARMS/keystone/blob/main/docker-compose.aiport.yml) to give each extra AI Port its own LAN IP on a physical NIC. Each container gets its own `:443` and automatic UDP `10001` LAN discovery.
+
+<Steps>
+<Step>
+
+#### Create the state directory
+
+Create a host state directory owned by UID/GID `10001`:
+
+```sh
+sudo install -d -m 0700 -o 10001 -g 10001 ./state-aiport-2
+```
+
+</Step>
+<Step>
+
+#### Set the network variables
+
+Set these in `.env` (or edit the defaults in the Compose file):
+
+```dotenv title=".env"
+KEYSTONE_CONTROLLER_IP=192.0.2.10
+KEYSTONE_AIPORT_PARENT_IFACE=eth1
+KEYSTONE_AIPORT_SUBNET=192.0.2.0/24
+KEYSTONE_AIPORT_GATEWAY=192.0.2.1
+KEYSTONE_AIPORT_IP=192.0.2.61
+```
+
+</Step>
+<Step>
+
+#### Start it
+
+```sh
+docker compose -p keystone-aiport-2 -f docker-compose.aiport.yml up -d
+```
+
+For each additional virtual AI Port, add another service to the file with a new service name, `container_name`, hostname, IP and state folder.
+
+</Step>
+</Steps>
+
+Linux `macvlan` containers cannot talk directly to the Docker host IP without a macvlan shim. That is fine for AI-Port-only containers, because they only connect to Protect and your cameras.
+
+The standalone Compose file uses the project name `keystone-aiport-2` so you can keep it beside the primary stack. If you set `COMPOSE_PROJECT_NAME` in a shared `.env`, pass `-p keystone-aiport-2` on standalone Compose commands to keep the projects separate.
+
+#### Upgrading an existing standalone container [#upgrade-standalone-aiport]
+
+To move an existing standalone AI Port from the old shared project, run the commands below from the existing Compose directory. Substitute your container name in the first command if you customized it. The first Compose command removes the old AI Port container and its macvlan network. Keep `./state-aiport-2` mounted at `/state` to preserve its adoption identity, and omit `--remove-orphans` so the primary stack keeps running.
+
+```sh
+old_project=$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' keystone-aiport-2)
+COMPOSE_REMOVE_ORPHANS=false docker compose -p "$old_project" -f docker-compose.aiport.yml down
+docker compose -p keystone-aiport-2 -f docker-compose.aiport.yml up -d
+```
+
+### Dedicated IP on an existing host [#ip-alias]
+
+On a host with a secondary LAN IP (an IP alias or spare NIC, for example `192.0.2.51`), bind `:443` only on that address:
+
+```yaml title="config.yaml"
+aiport:
+  bind_host: 192.0.2.51       # or KEYSTONE_AIPORT_BIND_HOST
+  advertise_ip: 192.0.2.51    # or KEYSTONE_AIPORT_ADVERTISE_IP
+```
+
+Any other service or primary AI Port using port `443` on the same host must also bind its own specific IP rather than `0.0.0.0:443`.
+
+When running multiple Keystone processes in the same host network namespace, for each extra instance:
+
+- give it its own `state_dir` (`KEYSTONE_STATE_DIR`) and `aiport.hostname`,
+- disable its dashboard (`web.enabled: false`) or assign a distinct `web.port`,
+- set `device.discovery_enabled: false`, and adopt the extra AI Port by IP in Protect, so only one process owns UDP `10001`.
+
+### Dashboards for extra AI Ports [#aiport-dashboards]
+
+If you run multiple standalone AI Port containers, each has its own optional dashboard on port `8088` of its own LAN IP, with no login. It shows recent activity and only the cameras paired to that instance. The primary Keystone dashboard's AI Port camera list likewise shows only its own pairings.
+
+To turn on a standalone port's dashboard, set `KEYSTONE_AIPORT_WEB_ENABLED=true` and open `http://<AI-Port-IP>:8088/#cameras` from your trusted LAN.
+
+## Small objects and wildlife (motion crops) [#motion-crops]
+
+Motion crops are opt-in. YOLOX scales the whole frame down to its input size (640 pixels for `yolox_m`), so a squirrel, bird or distant object can shrink to a few pixels, and its motion can stay below the frame-motion threshold. Motion crops take a closer look at compact foreground motion that no whole-frame detection explains.
+
+Set `aiport.motion_crops: 1` (or `KEYSTONE_AIPORT_MOTION_CROPS=1`) to scan up to one crop per analyzed frame. Higher values allow more crops, up to `4`, and `0` turns it off. Each crop costs one extra YOLOX inference.
+
+```yaml title="config.yaml"
+aiport:
+  motion_crops: 1                   # Crops scanned per frame around compact foreground motion (0 = off, max 4)
+  motion_crop_types: [animal]       # Protect object types kept from motion crops (animal, person, vehicle)
+  motion_crop_clip_animals: true    # Also classify small unexplained motion with the shared CLIP encoder
+```
+
+- Keystone cuts the crops from snapshot-resolution frames (`aiport.snapshot_max_width`), or from analyzer frames when snapshot frames are disabled. Crops honor Protect's smart and exclude zones.
+- YOLOX scans the crops only when the frame they're cut from is at least 1.5 times the detector input size.
+- `aiport.motion_crop_types` (`KEYSTONE_AIPORT_MOTION_CROP_TYPES`) sets which object types YOLOX keeps from crops: `animal`, `person` or `vehicle`, default `[animal]`. The animal-only default avoids full-resolution lookalikes of people, such as patio table plants and chairs. On long-range cameras, you can add `person` or `vehicle`.
+- When `animal` is in that list and the AI Key's shared CLIP embedder is available, `aiport.motion_crop_clip_animals` (`KEYSTONE_AIPORT_MOTION_CROP_CLIP_ANIMALS`, default `true`) also checks small areas of unexplained motion (up to 4% of the frame) for wildlife such as squirrels, raccoons, foxes and rabbits. CLIP-only detections need two frames with fresh local motion to confirm.
+- A spiderweb near the lens can reflect infrared light and look like a small moving animal. When a quiet reference frame is available, Keystone checks whether the same background detail is still visible through a bright patch. If it is, Keystone discards that CLIP match before tracking. This check leaves YOLOX detections unchanged.
+- Keystone follows active crop tracks with YOLOX while they pause (CLIP spotting runs only on fresh moving blobs) and stops cropping them once they're marked stationary. Sparse filamentous trails, such as night-vision spiderwebs, and crop detections outside the triggering motion region are ignored. If analysis lags, it skips the optional crops automatically.
+- The AI Port status field `motionCrops` reports scan, hit and CLIP spotter counters. Within `clipAnimals`, `reflections` counts how many of the rejected matches looked like reflections.
+
+## Animal verification [#animal-verification]
+
+Animal verification is opt-in. Set `aiport.animal_clip_verify: true` to check YOLOX animal boxes with the shared search CLIP encoder before smart tracking.
+
+For cameras with Animal enabled in Protect, Keystone compares each candidate crop with positive animal prompts and competing look-alike prompts. It keeps the box when the best positive score minus the best negative score reaches `animal_clip_min_margin` (default `-0.02`). A higher margin can also suppress genuine animals. You can replace either prompt list to suit the scene, for example to include foliage among the alternatives for an outdoor camera.
+
+```yaml title="config.yaml"
+aiport:
+  animal_clip_verify: true
+  animal_clip_min_margin: -0.02     # Required best animal minus best look-alike cosine score
+  animal_clip_timeout_seconds: 2    # Maximum wait for this frame; busy cameras pass their candidates through
+  animal_clip_cache_seconds: 8      # Reuse a decision for a nearly identical box on this camera; 0 disables reuse
+  # Each list replaces the corresponding built-in prompts, for example on a wildlife camera:
+  # animal_clip_positive_prompts: ["a photo of a bird", "a photo of a deer", "a photo of a fox"]
+  # animal_clip_negative_prompts: ["a photo of leaves", "a photo of a branch", "a photo of a person"]
+```
+
+- Verification uses the AI Key's image-capable CLIP embedder. AI-Port-only installations and text-only embedding backends retain YOLOX detections.
+- One batch of up to two new crops runs at a time across the service. The camera that starts a check waits up to `animal_clip_timeout_seconds` (2 s by default). Other cameras pass uncached candidates through while it is busy.
+- Overlapping boxes on the same camera can reuse a decision for `animal_clip_cache_seconds` (8 s by default, `0` to disable).
+- The AI Port status field `animalVerification` reports completed checks, below-margin decisions, cache hits and candidates passed without a decision.
+
+See the [example configuration](https://github.com/seeARMS/keystone/blob/main/config.example.yaml) for every AI Port setting.
+
+## Detection timing [#detection-timing]
+
+When inference can't keep up with live video, Keystone skips superseded frames and analyzes the newest available frame. It backdates detections to account for decoder lag, using video timestamps from the relay or estimating lag from frame arrivals on direct RTSP streams, such as H.265 without VA-API re-encoding. If a decoder still falls far behind, Keystone logs a warning and restarts it to catch up with live video.
+
+The dashboard's **Virtual AI Port** card warns when a camera has at least 5 seconds of lag or 5 skipped frames in the last 5 minutes. [Hardware acceleration](/docs/hardware/intel/) can help the host keep up. Home Assistant's `lite` profile uses `yolox_tiny` at 640 pixels wide and disables the separate 1920-pixel snapshot output. Elsewhere, set the same in `config.yaml`:
+
+```yaml title="config.yaml"
+aiport:
+  detector_variant: yolox_tiny
+  analyze_max_width: 640
+  snapshot_max_width: 0
+```
+
+### Camera clock (experimental) [#camera-clock]
+
+To try camera-based timestamps for AI Port detections, set `aiport.camera_clock: ALL` in `config.yaml` or set `KEYSTONE_AIPORT_CAMERA_CLOCK=ALL`. Quote a single camera device ID in YAML to limit the experiment to that camera. Leave the setting empty to use the default timing above. Compatible RTSP streams supply relative timestamps, and Keystone falls back to the default timing when it cannot calibrate.
+
+Once the camera clock calibrates, Keystone processes short bursts in order. It buffers up to two seconds of sampled frames, with a limit of 32 frames per camera. If a burst exceeds that limit or the oldest queued frame has waited two seconds, Keystone skips to the newest frame. During catch-up it skips intermediate frames that lack a calibrated timestamp. The newest frame can fall back to the default timing.
+
+If you ran the development experiment with `KEYSTONE_EXPERIMENT_CAMERA_CLOCK`, switch to `KEYSTONE_AIPORT_CAMERA_CLOCK`.
+
+## ONVIF sub-stream relay [#substreams]
+
+Sub-stream relay is on by default. For paired ONVIF cameras, Keystone queries the camera's ONVIF Media service to find a lower-resolution H.264 sub-stream for Protect's `video2` (Medium/live grid) and `video3` (Low) channels, while keeping `video1` (High/recording) and local AI analysis on the full main stream.
+
+Keystone looks for the ONVIF service on ports 80, 8000, 8080 and 2020 (TP-Link Tapo), or 443 and 8443 for cameras paired over `rtsps://`. If discovery finds no matching sub-stream or the sub-stream fails to start, Keystone automatically keeps `video2`/`video3` on the main relay.
+
+Set `aiport.substream_discovery: false` (or `KEYSTONE_AIPORT_SUBSTREAM_DISCOVERY=false`) to disable sub-stream discovery on single-session Wi-Fi cameras.
+
+## Camera names [#camera-names]
+
+Without a Protect API key, the dashboard shows paired cameras by MAC address. To show Protect names alongside MAC addresses:
+
+1. Open **Integrations** in your console's Protect app and create an API key with read access to the paired cameras.
+2. For the standalone Compose template, set `KEYSTONE_CONTROLLER_API_KEY` in its `.env` and recreate the container. Deployments that load a `config.yaml` can also set `controller.api_key` there.
+
+Keystone refreshes the local Protect camera list every five minutes over HTTPS on TCP `443`. It pins the console's certificate on first use by default. To verify the certificate on the first connection too, set `KEYSTONE_CONTROLLER_API_FINGERPRINT` (or `controller.api_fingerprint`) to its independently verified SHA-256 fingerprint.
+
+If your deployment loads a `config.yaml`, an explicit name in its [`cameras:`](/docs/reference/configuration/core/#cameras) section takes precedence. Cameras without a known name display their MAC address.

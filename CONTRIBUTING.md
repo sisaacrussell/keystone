@@ -24,11 +24,11 @@ Fork the repository, clone your fork, and create a branch from the current `main
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e ".[dev]"
-ruff check src tests
+ruff check src tests packages/keystone-perception
 pytest -q
 ```
 
-To run Keystone against your own Protect controller, follow the **Manual install** instructions in the [quick start](README.md#quick-start) to create a local configuration, pin the controller certificate, and start the service.
+To run Keystone against your own Protect controller, follow the [manual Python install](https://keystone.armstr.ng/docs/install/manual-python/) to create a local configuration, pin the controller certificate, and start the service.
 
 ## Dashboard changes
 

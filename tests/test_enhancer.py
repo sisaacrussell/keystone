@@ -1,5 +1,6 @@
 """Non-face crop enhancement and optional Real-ESRGAN lifecycle."""
 
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 
@@ -84,6 +85,8 @@ def test_sr_model_is_opt_in_and_shared_across_threads(tmp_path, monkeypatch):
 def test_openvino_inference_failure_retries_and_reuses_cpu(monkeypatch, tmp_path):
     runner = enhancer.ImageEnhancer(EnhanceConfig(model_dir=str(tmp_path)), plate_sr=True)
     attempts = []
+    failed_refs = []
+    released_before_cpu = None
 
     class Session:
         def __init__(self, gpu):
@@ -95,9 +98,16 @@ def test_openvino_inference_failure_retries_and_reuses_cpu(monkeypatch, tmp_path
             return [feeds["input"].repeat(4, axis=2).repeat(4, axis=3)]
 
     def load(path, *, allow_openvino, **kwargs):
+        nonlocal released_before_cpu
         attempts.append(allow_openvino)
+        if not allow_openvino and failed_refs:
+            released_before_cpu = tuple(ref() is None for ref in failed_refs)
         provider = f"{OPENVINO_EP}(GPU)" if allow_openvino else CPU_EP
-        return guard_session(Session(allow_openvino), label=kwargs["label"], provider=provider), provider
+        raw = Session(allow_openvino)
+        guarded = guard_session(raw, label=kwargs["label"], provider=provider)
+        if allow_openvino:
+            failed_refs.extend((weakref.ref(guarded), weakref.ref(raw)))
+        return guarded, provider
 
     monkeypatch.setattr(enhancer, "create_onnx_session", load)
     monkeypatch.setattr(enhancer, "ensure_enhance_model", lambda spec, path, **kw: path / spec.filename)
@@ -105,6 +115,7 @@ def test_openvino_inference_failure_retries_and_reuses_cpu(monkeypatch, tmp_path
     for _ in range(2):
         runner.enhance_sync(data, kind="plate")
     assert attempts == [True, False] and runner.fallbacks == 0
+    assert released_before_cpu == (True, True)
     assert runner.status()["plateSrProvider"] == CPU_EP
     assert runner._sr_session.requested_provider == f"{OPENVINO_EP}(GPU)"
     assert runner._sr_session.fallback_reason == "Inference failed: device failed at inference"

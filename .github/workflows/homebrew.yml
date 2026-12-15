@@ -4,12 +4,17 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to publish using the workflow on main (e.g. v0.1.14)
+        type: string
   pull_request:
     paths:
       - '.github/workflows/homebrew.yml'
       - 'scripts/generate-brew-formula.py'
       - 'pyproject.toml'
       - 'src/keystone/**'
+      - 'packages/keystone-perception/**'
 
 permissions:
   contents: read
@@ -26,38 +31,53 @@ jobs:
   generate:
     runs-on: macos-latest
     outputs:
-      runners: ${{ steps.runners.outputs.runners }}
+      release_tag: ${{ steps.release.outputs.tag }}
     steps:
+      - name: Select release source
+        id: release
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF" == "refs/heads/main" ]] || {
+              echo "Run from main when specifying a release tag."
+              exit 1
+            }
+            tag="$REQUESTED_TAG"
+          elif [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            echo "Select a release tag or run from main with release_tag."
+            exit 1
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a release tag in vX.Y.Z format."; exit 1; }
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+            [[ "$draft" == "false" ]] || { echo "The selected release must be published on GitHub."; exit 1; }
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
-          # A pull request's merge commit and its base, for the runner choice below
-          fetch-depth: 2
-      # Intel installs its own wheel resources, so test it when those can change. Source-only
-      # pull requests run the same Python on both architectures.
-      - name: Choose smoke-test runners
-        id: runners
-        shell: bash
-        run: |
-          runners='["macos-latest", "macos-15-intel"]'
-          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]] &&
-             git diff --quiet HEAD^1 HEAD -- pyproject.toml scripts/generate-brew-formula.py .github/workflows/homebrew.yml; then
-            runners='["macos-latest"]'
-          fi
-          echo "runners=$runners" >> "$GITHUB_OUTPUT"
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', steps.release.outputs.tag) || '' }}
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - run: python -m pip install uv
       - name: Generate and validate formula
         shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
             version=$(python scripts/release.py --current)
             git archive --prefix="keystone-$version/" --format=tar.gz HEAD > "keystone-$version.tar.gz"
             python scripts/generate-brew-formula.py --tag "v$version" --source-url "file://$GITHUB_WORKSPACE/keystone-$version.tar.gz"
           else
-            [[ "$GITHUB_REF_TYPE" == "tag" ]] || { echo "Select a release tag when dispatching this workflow."; exit 1; }
-            python scripts/generate-brew-formula.py --tag "$GITHUB_REF_NAME"
+            python scripts/generate-brew-formula.py --tag "$RELEASE_TAG"
           fi
           ruby -c Formula/keystone.rb
       - uses: actions/upload-artifact@v4
@@ -69,24 +89,18 @@ jobs:
 
   smoke-test:
     needs: generate
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: ${{ fromJSON(needs.generate.outputs.runners) }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - &download-formula
+        uses: actions/download-artifact@v4
         with:
           name: homebrew-formula
-      - name: Install Homebrew Python on Intel
-        if: runner.arch == 'X64'
-        # The Intel image ships python.org symlinks where Homebrew links its versioned commands.
-        run: brew install --overwrite python@3.13
-      - name: Install and test formula
+      - &install-and-test
+        name: Install and test formula
         shell: bash
         run: |
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            # GitHub's runner-specific workspace path may differ across architectures.
+            # The generate job's workspace path may differ from this runner's.
             sed -i '' "s|file://.*/keystone-|file://$PWD/keystone-|" Formula/keystone.rb
           fi
           git init
@@ -98,15 +112,42 @@ jobs:
           fi
           brew install --build-from-source seearms/keystone/keystone
           brew test seearms/keystone/keystone
-      # The formula file is identical on both runners, so audit it once.
       - name: Audit formula
-        if: runner.arch == 'ARM64'
         run: brew audit --formula seearms/keystone/keystone
 
+  # Homebrew builds no bottles for Intel Macs (Tier 3), so this job compiles Python, FFmpeg,
+  # PostgreSQL and their dependencies from source, which takes hours. Releases run it to report
+  # Intel problems, but pull requests skip it and publishing does not wait for it.
+  smoke-test-intel:
+    needs: generate
+    if: github.event_name != 'pull_request'
+    runs-on: macos-15-intel
+    steps:
+      - *download-formula
+      - name: Install Homebrew Python
+        # Python.org links on the Intel image can block Homebrew from linking Python dependencies.
+        run: |
+          # The Intel image's legacy OpenSSL link blocks Homebrew's OpenSSL dependency upgrade.
+          brew_prefix=$(brew --prefix)
+          openssl_link="$brew_prefix/bin/openssl"
+          if [[ -L "$openssl_link" && "$openssl_link" -ef "$brew_prefix/opt/openssl@1.1/bin/openssl" ]]; then
+            rm -- "$openssl_link"
+          fi
+          for python_link in "$brew_prefix"/bin/*; do
+            if [[ -L "$python_link" ]] &&
+               [[ "$(readlink "$python_link")" =~ ^/Library/Frameworks/Python\.framework/Versions/[^/]+/bin/[^/]+$ ]]; then
+              rm -- "$python_link"
+            fi
+          done
+          brew install --overwrite python@3.13
+      - *install-and-test
+
   publish:
-    if: github.ref_type == 'tag' && github.repository == 'seeARMS/keystone'
-    needs: smoke-test
+    if: github.repository == 'seeARMS/keystone' && needs.generate.outputs.release_tag != ''
+    needs: [generate, smoke-test]
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ needs.generate.outputs.release_tag }}
     concurrency:
       group: homebrew-tap
       queue: max
@@ -127,7 +168,7 @@ jobs:
           formula = File.read("tap/Formula/keystone.rb")
           published = formula[%r{^  url "https://github\.com/seeARMS/keystone/archive/refs/tags/v([^"/]+)\.tar\.gz"$}, 1]
           abort "Cannot determine the published Keystone version" unless published
-          release = ENV.fetch("GITHUB_REF_NAME").delete_prefix("v")
+          release = ENV.fetch("RELEASE_TAG").delete_prefix("v")
           newer = Gem::Version.new(release) > Gem::Version.new(published)
           puts "Published v#{published}, requested v#{release}, publishing: #{newer}"
           File.open(ENV.fetch("GITHUB_OUTPUT"), "a") { |out| out.puts "newer=#{newer}" }
@@ -138,5 +179,5 @@ jobs:
           cp ../Formula/keystone.rb Formula/keystone.rb
           git add Formula/keystone.rb
           git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
-            commit -m "Keystone $GITHUB_REF_NAME"
+            commit -m "Keystone $RELEASE_TAG"
           git push origin HEAD:main

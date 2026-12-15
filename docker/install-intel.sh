@@ -1,6 +1,14 @@
 #!/bin/sh
 set -eu
 
+drivers_only=0
+if [ "$#" -eq 1 ] && [ "$1" = --drivers-only ]; then
+    drivers_only=1
+elif [ "$#" -ne 0 ]; then
+    printf 'Usage: %s [--drivers-only]\n' "$0" >&2
+    exit 2
+fi
+
 # Trixie ships VA-API and the ICD loaders. Use Intel's matched compute-runtime
 # and graphics compiler release packages for the OpenCL and Level Zero drivers.
 # https://github.com/intel/compute-runtime/releases/tag/26.09.37435.1
@@ -26,9 +34,16 @@ c1e1ecdfe2064c047c552651cfdcdafc504f2033afafba65654338b880048b67 $legacy_igc_rel
 dd016400f87fa2b6a9fa9fbcca7eb4a2629174a29de679709f9bec5cede88b0e $legacy_igc_release/intel-igc-opencl_1.0.17537.24_amd64.deb
 EOF
 
+set -- intel-media-va-driver ocl-icd-libopencl1 libva-drm2 libze1 "$temp_dir"/*.deb
+if [ "$drivers_only" -eq 1 ]; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends "$@" >/dev/null
+    exit 0
+fi
+
 apt-get update
-apt-get install -y --no-install-recommends \
-    intel-media-va-driver ocl-icd-libopencl1 libva-drm2 libze1 "$temp_dir"/*.deb
+apt-get install -y --no-install-recommends "$@"
 rm -rf /var/lib/apt/lists/*
 
 # Both wheels install the same onnxruntime module. Installing .[openvino]

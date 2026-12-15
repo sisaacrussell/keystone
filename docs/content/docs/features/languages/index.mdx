@@ -1,0 +1,120 @@
+---
+title: Search in other languages
+description: Use Find Anything offline in Dutch, French, German or Russian with Keystone's local dictionary translation or an Ollama model.
+---
+
+[Find Anything](/docs/features/find-anything/) searches in English by default. Keystone can also take queries in **Dutch**, **French**, **German** and **Russian**, offline. It parses time expressions in the controller's timezone and translates the visual terms to English before they reach CLIP.
+
+Translation keeps the configured CLIP model, Protect RAM tags and the search response format. Existing event embeddings stay searchable with the same model, so you don't need to re-index anything.
+
+<Cards>
+  <Card title="Dutch search" href="/docs/features/languages/dutch/" description="language: nl, with example queries and Dutch time expressions" />
+  <Card title="French search" href="/docs/features/languages/french/" description="language: fr, including common Québec vocabulary" />
+  <Card title="German search" href="/docs/features/languages/german/" description="language: de, with German dates, clocks and parts of the day" />
+  <Card title="Russian search" href="/docs/features/languages/russian/" description="language: ru, with Russian dates, clocks, parts of the day and registration plates" />
+</Cards>
+
+## Turn it on [#enable]
+
+Add this to `config.yaml` and restart Keystone:
+
+<Tabs items={['Dutch', 'French', 'German', 'Russian']}>
+<Tab value="Dutch">
+
+```yaml title="config.yaml"
+search:
+  language: nl
+  translation:
+    enabled: true
+    backend: dictionary
+```
+
+</Tab>
+<Tab value="French">
+
+```yaml title="config.yaml"
+search:
+  language: fr
+  translation:
+    enabled: true
+    backend: dictionary
+```
+
+</Tab>
+<Tab value="German">
+
+```yaml title="config.yaml"
+search:
+  language: de
+  translation:
+    enabled: true
+    backend: dictionary
+```
+
+</Tab>
+<Tab value="Russian">
+
+```yaml title="config.yaml"
+search:
+  language: ru
+  translation:
+    enabled: true
+    backend: dictionary
+```
+
+</Tab>
+</Tabs>
+
+## Settings [#settings]
+
+The full `search` section of the sample configuration, with its defaults:
+
+```yaml title="config.yaml"
+# Find Anything query language. Set language: nl, de, fr or ru and translation.enabled: true for
+# offline Dutch, German, French or Russian.
+search:
+  language: en                # en | nl | de | fr | ru | auto
+  auto_default_language: en   # en | nl | de | fr | ru, used when auto has no clear match
+  translation:
+    enabled: false
+    backend: dictionary       # none | dictionary | ollama
+    fallback_to_original: true # Use the original visual text if Ollama fails
+    timeout_seconds: 5
+    cache_size: 256            # 0 disables the Ollama translation cache
+    ollama:
+      base_url: ""             # Reuse vision.base_url for Ollama vision, otherwise http://127.0.0.1:11434
+      model: ""                # Reuse vision.model for Ollama vision, or specify an installed model
+```
+
+The environment variables below override the corresponding YAML settings.
+
+| YAML setting | Environment variable | Default |
+| --- | --- | --- |
+| `search.language` | `KEYSTONE_SEARCH_LANGUAGE` | `en` |
+| `search.auto_default_language` | `KEYSTONE_SEARCH_AUTO_DEFAULT_LANGUAGE` | `en` |
+| `search.translation.enabled` | `KEYSTONE_SEARCH_TRANSLATION_ENABLED` | `false` |
+| `search.translation.backend` | `KEYSTONE_SEARCH_TRANSLATION_BACKEND` | `dictionary` |
+| `search.translation.fallback_to_original` | `KEYSTONE_SEARCH_TRANSLATION_FALLBACK_TO_ORIGINAL` | `true` |
+| `search.translation.timeout_seconds` | `KEYSTONE_SEARCH_TRANSLATION_TIMEOUT_SECONDS` | `5` |
+| `search.translation.cache_size` | `KEYSTONE_SEARCH_TRANSLATION_CACHE_SIZE` | `256` |
+| `search.translation.ollama.base_url` | `KEYSTONE_SEARCH_TRANSLATION_OLLAMA_BASE_URL` | empty |
+| `search.translation.ollama.model` | `KEYSTONE_SEARCH_TRANSLATION_OLLAMA_MODEL` | empty |
+
+The [configuration reference](/docs/reference/configuration/vision-and-search/#search) lists the same settings with the rest of `config.yaml`.
+
+## Translation backends [#translation-backends]
+
+- **`dictionary`** (default) runs locally without additional models. It covers common camera objects, colours, clothing, actions and inflections, and leaves unsupported words in the query. Recognized multiword names, identifiers, configured vehicle nicknames and quoted text are kept as written.
+- **`none`**, or `translation.enabled: false`, keeps the original visual text while still parsing time expressions in the selected language.
+- **`ollama`** uses an installed text-generation model that can translate into English and produce structured JSON through Ollama's native chat API. It sends the visual text only. If Ollama also provides event descriptions, blank Ollama fields reuse `vision.base_url` and `vision.model`. Set `search.translation.ollama.model` to an installed small multilingual model to select a separate translator. With another vision provider, set the translation model explicitly; a blank endpoint in that case uses `http://127.0.0.1:11434`. See [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs).
+
+If Ollama times out or returns an invalid response, the default `fallback_to_original: true` searches the original visual text with the parsed time window. With `fallback_to_original: false`, a translation failure returns the standard Protect search error. Successful translations are cached in memory (`cache_size`; `0` disables the cache). A cold model may take longer than the default five seconds; you can raise `timeout_seconds` up to 60 seconds.
+
+## Automatic language detection [#auto]
+
+`language: auto` looks for the vocabulary and time expressions of Dutch, French, German and Russian, including in mixed queries such as `red car hier soir`. The language that reads more of the query wins. Short or ambiguous queries such as `auto` use `auto_default_language` (English by default). On a tie, a language that reads both the time and the description beats one that reads only one of them; otherwise Dutch is checked first, then German, French and Russian. Cyrillic words count as strong evidence for Russian, and Latin-only queries never select it. Each language page explains which words count as evidence. For consistent results in one language, set `language` to `nl`, `fr`, `de` or `ru` instead.
+
+## Limits [#limits]
+
+- Keystone returns one contiguous time window per search.
+- Keystone checks for common negation words in the source and translation, but negation scope and exclusion of objects remain limitations of CLIP search.

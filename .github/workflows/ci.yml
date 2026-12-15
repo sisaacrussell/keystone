@@ -70,6 +70,12 @@ jobs:
             $ks.environment.KEYSTONE_ACCEL_FFMPEG_HWACCEL == "none" and
             .services.postgres.image == "ghcr.io/seearms/keystone-postgres:edge"
           ' <<<"$intel_json"
+          openvino_cpu_json=$(KEYSTONE_IMAGE_TAG=edge \
+            docker compose -f docker-compose.yml -f docker-compose.openvino-cpu.yml config --format json)
+          jq -e '
+            .services.keystone as $ks |
+            $ks.image == "ghcr.io/seearms/keystone:edge-intel" and ($ks | has("devices") | not)
+          ' <<<"$openvino_cpu_json"
 
           echo '# Operator settings survive a rerun' >> config.yaml
           original=$(sha256sum .env config.yaml)
@@ -186,10 +192,28 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Lint with ruff
-        run: ruff check src tests
+        run: ruff check src tests packages/keystone-perception
 
       - name: Run pytest
         run: pytest -v
+
+  # keystone-perception on its own, without the onnx extra: the core must not need ONNX Runtime.
+  perception-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: packages/keystone-perception
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev]"
+      - name: Check that ONNX Runtime is not installed
+        run: python -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('onnxruntime') is not None)"
+      - run: ruff check .
+      - run: pytest -v
 
   macos-test:
     runs-on: macos-latest
@@ -203,7 +227,7 @@ jobs:
         run: *install-ffmpeg
       - name: Install dependencies
         run: python -m pip install -e ".[dev]"
-      - run: ruff check src tests
+      - run: ruff check src tests packages/keystone-perception
       - run: pytest -v
 
   dashboard:

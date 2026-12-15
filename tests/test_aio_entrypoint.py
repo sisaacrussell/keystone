@@ -1,5 +1,6 @@
 import inspect
 import json
+import logging
 import os
 import re
 import shutil
@@ -22,6 +23,11 @@ UNRAID_TEMPLATE = ROOT / "unraid/keystone.xml"
 VISION_URL = "http://192.0.2.50:11434"
 POSTGRES_SETUP = ROOT / "docker/init-protect-db.sql"
 TEST_PG_PASSWORD = "test-only !@:/% password"
+UNRAID_PROVIDER_OPTIONS = {
+    "KEYSTONE_VISION_PROVIDER": ("ollama", "openai-compatible", "openai", "anthropic", "openvino", "disabled"),
+    "KEYSTONE_ACCEL_PROVIDER": ("auto", "cpu", "openvino", "cuda", "migraphx"),
+    "KEYSTONE_ACCEL_FFMPEG_HWACCEL": ("auto", "vaapi", "none"),
+}
 
 
 def test_aio_entrypoint_bash_syntax():
@@ -60,20 +66,9 @@ def test_unraid_template_variables():
     assert variables.keys() <= config_env | entrypoint_env
     assert variables["KEYSTONE_CONTROLLER_HOST"].get("Required") == "true"
 
-    provider = variables["KEYSTONE_VISION_PROVIDER"]
-    assert provider.attrib["Default"].split("|") == [
-        "",
-        "ollama",
-        "openai-compatible",
-        "openai",
-        "anthropic",
-        "disabled",
-    ]
-    assert not provider.text
-
     for target in ("PROVIDER", "BASE_URL", "MODEL", "API_KEY"):
         assert variables[f"KEYSTONE_VISION_{target}"].get("Required") == "false"
-    for target in ("BASE_URL", "MODEL", "API_KEY"):
+    for target in ("PROVIDER", "BASE_URL", "MODEL", "API_KEY"):
         field = variables[f"KEYSTONE_VISION_{target}"]
         assert field.get("Default") == ""
         assert not field.text
@@ -103,20 +98,57 @@ def test_unraid_template_variables():
     assert aiport.get("Default") == "false|true"
     assert aiport.text == "false"
 
-    for target, default in {
-        "PROVIDER": "|auto|openvino|cuda|migraphx|cpu",
-        "OPENVINO_DEVICE": "",
-        "FFMPEG_HWACCEL": "|auto|vaapi|none",
-    }.items():
+    for target in ("PROVIDER", "OPENVINO_DEVICE", "FFMPEG_HWACCEL"):
         field = variables[f"KEYSTONE_ACCEL_{target}"]
-        assert field.get("Default") == default
+        assert field.get("Default") == ""
         assert field.get("Display") == "advanced"
         assert field.get("Required") == "false"
         assert not field.text
 
+    for target, options in UNRAID_PROVIDER_OPTIONS.items():
+        description = variables[target].attrib["Description"]
+        assert "Leave blank to use config.yaml" in description
+        for option in options:
+            assert re.search(rf"(?<![\w-]){re.escape(option)}(?![\w-])", description)
+    for field in variables.values():
+        if "|" in field.attrib["Default"]:
+            assert field.text and field.text in field.attrib["Default"].split("|"), field.attrib
+
     assert container.findtext("Repository") == "ghcr.io/seearms/keystone-aio:latest"
     assert "ghcr.io/seearms/keystone-aio:latest-intel" in container.findtext("Overview", "")
     assert not container.findall("./Config[@Type='Device']")
+
+
+def test_unraid_option_lists_use_yaml(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.yaml"
+    config = yaml.safe_load(EXAMPLE_CONFIG.read_text())
+    config["faces"]["enabled"] = True
+    config["device"]["advertise_ip"] = "192.0.2.10"
+    config_path.write_text(yaml.safe_dump(config))
+    expected = load_config(config_path, use_env=False)
+    option_lists = {
+        field.attrib["Target"]: field.attrib["Default"]
+        for field in ET.parse(UNRAID_TEMPLATE).getroot().findall("./Config[@Type='Variable']")
+        if "|" in field.attrib["Default"]
+    }
+    option_lists.update({
+        "KEYSTONE_VISION_PROVIDER": "|ollama|openai-compatible|openai|anthropic|disabled",
+        "KEYSTONE_ACCEL_PROVIDER": "|auto|openvino|cuda|migraphx|cpu",
+        "KEYSTONE_ACCEL_FFMPEG_HWACCEL": "|auto|vaapi|none",
+    })
+    for target, options in option_lists.items():
+        monkeypatch.setenv(target, options)
+    assert load_config(config_path) == expected
+
+    messages = []
+    assert load_config(config_path, env_messages=messages) == expected
+    assert len(messages) == len(option_lists)
+    for target in option_lists:
+        assert any(
+            level == logging.WARNING and target in msg
+            and "option list" in msg and "ignoring" in msg.lower()
+            for level, msg in messages
+        ), target
 
 
 @pytest.fixture(scope="module")
@@ -141,6 +173,8 @@ def aio_run(tmp_path, aio_bash):
     pgdata.mkdir()
     (pgdata / "PG_VERSION").write_text("17\n")
     config_path = tmp_path / "config.yaml"
+    state_path = tmp_path / "state"
+    state_path.mkdir()
     # Point the real startup script at test devices without touching host GPU devices.
     entrypoint = tmp_path / ENTRYPOINT.name
     script = ENTRYPOINT.read_text().replace("/dev/dri/", f"{tmp_path}/dri/")
@@ -149,7 +183,14 @@ def aio_run(tmp_path, aio_bash):
         "install": """printf 'install %s\n' "$*" >> "$ARGV_LOG"
 if [ "$1" != "-d" ]; then cp "$EXAMPLE_CONFIG" "$KEYSTONE_CONFIG"; fi
 """,
-        "chown": "exit 0",
+        "chown": r"""if [ "$1" = "-h" ]; then
+    shift
+    [ "$1" != "--" ] || shift
+    [ "$1" = "keystone:keystone" ] || exit 1
+    shift
+    for entry do printf '%s/%s\n' "$(pwd -P)" "${entry#./}"; done >> "${ARGV_LOG}.chown"
+fi
+""",
         "setpriv": r"""printf 'setpriv %s\n' "$*" >> "$ARGV_LOG"
 is_keystone=false
 if [ "$1" = "--reuid=keystone" ]; then is_keystone=true; fi
@@ -181,9 +222,32 @@ fi
 test "$PGPASSWORD" = "$TEST_PG_PASSWORD" || exit 1
 test -z "${KEYSTONE_POSTGRES_PASSWORD+x}" || exit 1
 test "$HOME" = "$KEYSTONE_STATE_DIR" || exit 1
+if [ -n "${TEST_PG_FAIL:-}" ]; then
+    # A server with a collation version mismatch warns on every connection.
+    printf '%s\n' 'WARNING:  database "postgres" has a collation version mismatch' \
+        'DETAIL:  The database was created using collation version 2.36, but the operating system provides version 2.41.' \
+        'HINT:  Rebuild all objects in this database that use the default collation and run ALTER DATABASE postgres REFRESH COLLATION VERSION, or build PostgreSQL with the right library version.' >&2
+fi
 case "$(cat)" in
-    *ROLLBACK*) test "${TEST_PG_FAIL:-}" != role ;;
-    *pg_extension*) if [ "${TEST_PG_FAIL:-}" != extensions ]; then echo 3; fi ;;
+    *'SET ROLE "'*)
+        if [ "${TEST_PG_FAIL:-}" = role ]; then
+            printf 'psql: error: permission denied to set role "unifi-protect"\nDETAIL:\tcredential=%s %0320d\n' \
+                "$PGPASSWORD" 0 >&2
+            exit 3
+        fi ;;
+    *ROLLBACK*)
+        if [ "${TEST_PG_FAIL:-}" = role ]; then
+            echo 'ERROR: permission denied to alter role. Only roles with CREATEROLE may alter this role.' >&2
+            exit 3
+        fi ;;
+    *pg_extension*)
+        case "${TEST_PG_FAIL:-}" in
+            extensions)
+                printf 'FATAL: permission denied for database "unifi-protect"\nDETAIL:\tUser lacks CONNECT.\n' >&2
+                exit 3 ;;
+            extension-count) echo 2 ;;
+            *) echo 3 ;;
+        esac ;;
     *) exit 1 ;;
 esac
 """,
@@ -254,7 +318,7 @@ PY
         "SETPRIV_LOG": str(tmp_path / "setpriv.log"),
         "PGDATA": str(pgdata),
         "KEYSTONE_CONFIG": str(config_path),
-        "KEYSTONE_STATE_DIR": str(tmp_path / "state"),
+        "KEYSTONE_STATE_DIR": str(state_path),
         "KEYSTONE_CONTROLLER_HOST": "192.0.2.10",
         "KEYSTONE_DEVICE_ADVERTISE_IP": "192.0.2.11",
         "KEYSTONE_DEVICE_POSTGRES_ADMIN_URL": "postgresql:///postgres?host=/run/postgresql",
@@ -296,6 +360,73 @@ def test_aio_bundled_postgres_keeps_socket_url_and_ensures_role(aio_run):
     assert "hostssl unifi-protect   unifi-protect   192.0.2.10/32" in (
         config_path.with_name("postgres") / "pg_hba.conf"
     ).read_text()
+
+
+def _treat_root_named_entries_as_root_owned(work: Path) -> None:
+    # Substitute only the UID predicate. The system find still traverses and prunes
+    # the fixture, so the test needs neither root access nor a particular local UID.
+    find = work / "bin" / "find"
+    find.write_text("""#!/bin/sh
+exec "$TEST_PYTHON" -c '
+import os
+import sys
+args = sys.argv[1:]
+index = args.index("-uid")
+assert args[index + 1] == "0"
+args[index:index + 2] = ["-name", "root-*"]
+os.execv(os.environ["REAL_FIND"], ["find", *args])
+' "$@"
+""")
+    find.chmod(0o755)
+
+
+def test_aio_repairs_only_root_owned_state_and_skips_postgres_and_config(aio_run):
+    run, config_path = aio_run
+    work = config_path.parent.resolve()
+    state = work / "data"
+    state.mkdir()
+    config_path = state / "root-config[manual].yaml"
+    config_path.write_bytes(EXAMPLE_CONFIG.read_bytes())
+    pgdata = state / "root-postgres"
+    (work / "postgres").rename(pgdata)
+    (pgdata / "root-file").touch()
+    outside = work / "outside"
+    outside.mkdir()
+    (outside / "root-outside").touch()
+    linked = state / "root-link"
+    linked.symlink_to(outside, target_is_directory=True)
+    gallery = state / "root-gallery"
+    gallery.mkdir()
+    cache = gallery / "root-cache with spaces"
+    cache.touch()
+    (gallery / "smb-owned").touch()
+    (gallery / "keystone-owned").touch()
+
+    _treat_root_named_entries_as_root_owned(work)
+    result = run(
+        KEYSTONE_STATE_DIR=str(state),
+        KEYSTONE_CONFIG=str(config_path),
+        PGDATA=str(pgdata),
+        REAL_FIND=shutil.which("find"),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"Gave 3 root-owned files under {state} back to the keystone user" in result.stdout
+    assert set((work / "argv.log.chown").read_text().splitlines()) == {str(gallery), str(cache), str(linked)}
+
+
+
+def test_aio_starts_when_state_repair_fails(aio_run):
+    run, config_path = aio_run
+    work = config_path.parent.resolve()
+    (work / "state" / "root-cache").touch()
+    _treat_root_named_entries_as_root_owned(work)
+    chown = work / "bin" / "chown"
+    chown.write_text('#!/bin/sh\n[ "$1" = -h ] || exit 0\necho "chown: Read-only file system" >&2\nexit 1\n')
+    chown.chmod(0o755)
+    result = run(REAL_FIND=shutil.which("find"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Read-only file system" in result.stderr
+    assert "root-owned files" not in result.stdout
 
 
 def test_aio_external_postgres_requires_password_before_setup(aio_run):
@@ -375,14 +506,21 @@ def test_aio_external_postgres_rejects_unsafe_endpoint(aio_run, host, port, sett
 
 
 @pytest.mark.parametrize(
-    ("tls", "failure", "message"),
+    ("tls", "failure", "message", "reason"),
     [
-        ("unavailable", "", "needs TLS 1.2 or newer"),
-        ("ready", "role", "could not rotate"),
-        ("ready", "extensions", "vector, pg_trgm and intarray"),
+        ("unavailable", "", "needs TLS 1.2 or newer", None),
+        (
+            "ready", "role", "could not rotate",
+            'permission denied to set role "unifi-protect" DETAIL: credential=<redacted>',
+        ),
+        (
+            "ready", "extensions", "vector, pg_trgm and intarray",
+            'FATAL: permission denied for database "unifi-protect" DETAIL: User lacks CONNECT.',
+        ),
+        ("ready", "extension-count", "vector, pg_trgm and intarray", None),
     ],
 )
-def test_aio_external_postgres_exits_when_a_requirement_fails(aio_run, tls, failure, message):
+def test_aio_external_postgres_exits_when_a_requirement_fails(aio_run, tls, failure, message, reason):
     run, config_path = aio_run
     result = run(
         KEYSTONE_POSTGRES_HOST="192.0.2.20",
@@ -391,8 +529,15 @@ def test_aio_external_postgres_exits_when_a_requirement_fails(aio_run, tls, fail
         TEST_PG_FAIL=failure,
     )
     assert result.returncode != 0
-    assert "ERROR:" in result.stderr
-    assert message in result.stderr
+    startup_error, = (line for line in result.stderr.splitlines() if line.startswith("ERROR:"))
+    assert message in startup_error
+    _, _, diagnostic = startup_error.partition(" PostgreSQL said: ")
+    if reason is None:
+        assert not diagnostic
+    else:
+        assert diagnostic.startswith(reason)
+        assert len(diagnostic) <= 300
+    assert "permission denied to alter role" not in result.stderr
     assert TEST_PG_PASSWORD not in result.stdout + result.stderr
     assert not config_path.exists()
     assert not config_path.with_name("forwarder.log").exists()
@@ -423,7 +568,9 @@ def test_external_postgres_check_waits_for_a_server_that_is_starting(monkeypatch
     calls = []
     monkeypatch.setattr(doctor, "_postgres_accepting", lambda *_: calls.append("ready") or next(accepting))
     monkeypatch.setattr(doctor, "_postgres_tls", lambda *_: True)
-    monkeypatch.setattr(doctor, "_postgres_permissions", lambda *_: calls.append("permissions") or (True, True))
+    monkeypatch.setattr(
+        doctor, "_postgres_permissions", lambda *_a, **_kw: calls.append("permissions") or (True, True)
+    )
     monkeypatch.setattr(doctor.time, "sleep", lambda _: None)
     doctor.check_external_postgres("postgresql://keystone@192.0.2.20:5432/postgres?sslmode=require")
     assert calls == ["ready", "ready", "ready", "permissions"]
@@ -446,6 +593,9 @@ def test_doctor_checks_the_external_postgres_server(tmp_path, monkeypatch):
     monkeypatch.setenv("KEYSTONE_POSTGRES_HOST", "postgres.example.invalid")
     monkeypatch.setenv("KEYSTONE_POSTGRES_PASSWORD", TEST_PG_PASSWORD)
     monkeypatch.setenv("KEYSTONE_CONTROLLER_HOST", "192.0.2.10")
+    broken_inherited = tmp_path / "broken-inherited.yaml"
+    broken_inherited.write_text("controller: [\n", encoding="utf-8")
+    monkeypatch.setenv("KEYSTONE_CONFIG", str(broken_inherited))
     for var in ("PGPASSWORD", "KEYSTONE_POSTGRES_USER", "KEYSTONE_POSTGRES_PORT"):
         monkeypatch.setenv(var, "")  # Restored on teardown, including PGPASSWORD set by doctor.
         monkeypatch.delenv(var)
@@ -470,7 +620,11 @@ def test_postgres_setup_sql_is_shared_and_safe_to_rerun():
     sql = POSTGRES_SETUP.read_text()
     statements = "\n".join(line for line in sql.splitlines() if not line.startswith("--"))
     assert "PASSWORD" not in statements.upper()
-    assert 'GRANT "unifi-protect" TO keystone WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;' in statements
+    assert 'RAISE EXCEPTION \'Role "unifi-protect" has incompatible privileges\';' in statements
+    assert "ALTER ROLE keystone NOCREATEROLE;" in statements
+    assert "CREATEROLE" not in statements.upper().replace("NOCREATEROLE", "").replace("ROLCREATEROLE", "")
+    assert 'REVOKE "unifi-protect" FROM keystone GRANTED BY %I CASCADE' in statements
+    assert 'GRANT "unifi-protect" TO keystone WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;' in statements
     assert statements.count("WHERE NOT EXISTS") == 3  # Two roles and the database
     assert statements.count("CREATE EXTENSION IF NOT EXISTS") == 3
     assert "COPY docker/init-protect-db.sql " in (ROOT / "docker/Dockerfile.aio").read_text()

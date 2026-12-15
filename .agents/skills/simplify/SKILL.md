@@ -31,5 +31,5 @@ Check four things:
 ## Finish
 
 1. Apply the fixes.
-2. Re-run the checks: `ruff check src tests` and `pytest -q`, plus `npm run typecheck && npm run lint && npm test && npm run build` in `web/` if `web/` changed.
+2. Re-run the checks: `ruff check src tests packages/keystone-perception` and `pytest -q`, plus `npm run typecheck && npm run lint && npm test && npm run build` in `web/` if `web/` changed.
 3. Briefly list what you changed, and anything you chose to leave alone and why.

@@ -19,6 +19,48 @@ if TYPE_CHECKING:
     from .config import AccelerationConfig
 
 
+_VAAPI_DRIVER_HINT = (
+    "FFmpeg's VA-API probe failed on an accessible render node. "
+    "Check FFmpeg's VA-API support for device initialization and video processing (scale_vaapi). "
+    "Install the matching userspace driver "
+    "(intel-media-va-driver for recent Intel GPUs or mesa-va-drivers for AMD). "
+    "Keystone's standard Docker images include only the AMD VA-API driver. "
+    "For Intel GPUs in Docker, use the -intel image (docker-compose.intel.yml)."
+)
+_VAAPI_PLATFORM_HINT = (
+    "Keystone's VA-API decode requires Linux. "
+    "Set acceleration.ffmpeg_hwaccel to auto to select the platform backend."
+)
+_VIDEOTOOLBOX_HINT = (
+    "VideoToolbox requires macOS and an FFmpeg build that lists videotoolbox in ffmpeg -hwaccels."
+)
+
+
+def explicit_decode_warning(accel: AccelerationConfig, ffmpeg_path: str) -> str | None:
+    """Explain why the AI Port cannot use an explicitly requested decode backend."""
+    mode = accel.ffmpeg_hwaccel
+    if not accel.enabled or mode not in {"vaapi", "videotoolbox"}:
+        return None
+
+    device = accel.ffmpeg_device
+    backend, _ = hw_probe.probe_video_decode(ffmpeg_path, mode, device)
+    if backend is not None:
+        return None
+
+    if mode == "videotoolbox":
+        hint = _VIDEOTOOLBOX_HINT
+    elif sys.platform != "linux":
+        hint = _VAAPI_PLATFORM_HINT
+    elif not hw_probe.probe_vaapi_device(device):
+        hint = (
+            f"{device} is missing or not accessible. Pass the render device through to the "
+            "container or VM, or set acceleration.ffmpeg_device to an accessible render node."
+        )
+    else:
+        hint = f"{_VAAPI_DRIVER_HINT} The configured render node is {device}."
+    return f"AI Port will decode video in software (acceleration.ffmpeg_hwaccel={mode}). {hint}"
+
+
 def _access_hint(path: str, gid: int, owner: str) -> str:
     if hw_probe.permissions_allow_rw(path):
         # The kernel's device policy (cgroup) denies the node despite its permissions.
@@ -110,18 +152,14 @@ def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dic
 
             if not backend:
                 if any(hw_probe.probe_vaapi_device(path) for path in candidates):
-                    hints.append(
-                        "FFmpeg could not initialize VA-API on an accessible render node. "
-                        "Check FFmpeg's VA-API support and install the matching userspace driver "
-                        "(intel-media-va-driver for recent Intel GPUs or mesa-va-drivers for AMD)."
-                    )
+                    hints.append(_VAAPI_DRIVER_HINT)
                 elif candidates and nodes and not os.path.exists(accel.ffmpeg_device):
                     hints.append(f"{accel.ffmpeg_device} is missing. Set acceleration.ffmpeg_device to an accessible render node.")
         elif mode == "vaapi":
-            hints.append("Keystone's VA-API decode requires Linux. Set acceleration.ffmpeg_hwaccel to auto to select the platform backend.")
+            hints.append(_VAAPI_PLATFORM_HINT)
 
         if (mode == "videotoolbox" or (mode == "auto" and sys.platform == "darwin")) and not backend:
-            hints.append("VideoToolbox requires macOS and an FFmpeg build that lists videotoolbox in ffmpeg -hwaccels.")
+            hints.append(_VIDEOTOOLBOX_HINT)
 
     return {
         "openvinoDevices": [{"id": device_id, "name": name} for device_id, name in devices or ()],

@@ -1,0 +1,119 @@
+---
+title: Core, controller & integrations
+description: Top-level config.yaml settings, Protect controller and virtual AI Key device options, dashboard web server, webhooks/MQTT notifier, camera hints and known vehicles.
+---
+
+Core daemon settings, UniFi Protect console connection, virtual AI Key identity, status dashboard, notifications, and per-camera/vehicle maps. See [Configuration overview](/docs/reference/configuration/) for file locations and `KEYSTONE_*` override rules.
+
+## General [#general]
+
+Top-level keys.
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `state_dir` | `./state` (relative to the working directory); sample config sets `/state` | `KEYSTONE_STATE_DIR` | Where Keystone keeps its identity, pinned certificates, downloaded models, face gallery, caches and `activity.sqlite3` history. Keep it across upgrades and restarts. Installs set it through the environment. On macOS, `keystone macos setup` writes `$(brew --prefix)/var/lib/keystone`. Give each extra Keystone process on the same host its own `state_dir`. |
+| `log_level` | `INFO` | `KEYSTONE_LOG_LEVEL` | Python log level: `DEBUG`, `INFO`, `WARNING` or `ERROR`. Unrecognized values use `INFO`. |
+| `ffmpeg_path` | `ffmpeg` on `PATH` (on macOS, also Homebrew's), else `/usr/bin/ffmpeg` | `KEYSTONE_FFMPEG_PATH` | FFmpeg executable for event frame and audio decoding, the AI Port relay, `keystone doctor` and `keystone faces test`. |
+| `max_queue_size` | `64` | — | Size of the bounded queue for live jobs from Protect. Backfill uses its own queue, sized by `embeddings.retroactive_max_queued`. |
+| `caption_window_ms` | `15000` | — | Maximum duration of each caption video export. The primary export uses the key moment and nearby detections. Keystone can fetch short additional exports for selected frames in distant detection phases. |
+
+## controller [#controller]
+
+The UniFi Protect console Keystone connects to.
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `host` | `192.168.1.1` | `KEYSTONE_CONTROLLER_HOST` | IP or hostname of your Protect console. Keystone accepts adoption requests from this address and auto-detects `device.advertise_ip` toward it. Keep it pointed at Protect behind NAT. |
+| `trusted_peers` | `[]` | `KEYSTONE_CONTROLLER_TRUSTED_PEERS` | Extra Protect source IPs/CIDRs (NAT, or a console routing Keystone's VLAN). YAML list or comma-separated string. Wildcard `/0` networks are rejected. Adoption still requires the configured controller in the payload. `install.sh`, `keystone macos setup` and `keystone-aio` (including the Home Assistant app) also apply it to PostgreSQL access rules. |
+| `control_port` | `7442` | `KEYSTONE_CONTROLLER_CONTROL_PORT` | UCP4 control WebSocket (`ds`) and AI Port avclient WSS |
+| `search_port` | `7443` | `KEYSTONE_CONTROLLER_SEARCH_PORT` | Find Anything NL Search WebSocket |
+| `media_port` | `7444` | `KEYSTONE_CONTROLLER_MEDIA_PORT` | Media export downloads and RAM callbacks |
+| `control_profile` | `device-service` | `KEYSTONE_CONTROLLER_PROFILE` | `device-service` for Protect 7.3+, `ucp4` for the strict subprotocol |
+| `auto_pin_tls` | `true` | `KEYSTONE_CONTROLLER_AUTO_PIN_TLS` | Pins Protect's TLS SHA-256 certificates on first connect when no fingerprint is pinned yet. With `false`, run [`keystone trust --pin`](/docs/reference/cli/#trust) before starting. |
+| `control_fingerprint` | empty | `KEYSTONE_CONTROLLER_FINGERPRINT` | Expected SHA-256 of the control/media certificate (`7442`/`7444`) |
+| `search_fingerprint` | empty | `KEYSTONE_CONTROLLER_SEARCH_FINGERPRINT` | Expected SHA-256 of the search certificate (`7443`) |
+| `api_key` | empty | `KEYSTONE_CONTROLLER_API_KEY` | Optional Protect integration API key for paired camera names. Create it under **Integrations** in Protect with read access to the paired cameras. Keystone refreshes the camera list every five minutes over HTTPS on TCP `443`. |
+| `api_fingerprint` | empty | `KEYSTONE_CONTROLLER_API_FINGERPRINT` | Optional SHA-256 pin for the console's HTTPS certificate on TCP `443`, which can differ from Protect's. Keystone pins it on first use by default; set an independently verified fingerprint to verify the first connection too. |
+
+Pinned fingerprints are stored as `<state_dir>/controller-control.sha256`, `controller-search.sha256` and `controller-api.sha256`. See [camera names](/docs/features/third-party-cameras/#camera-names), [trusted peers](/docs/install/docker/#trusted-peers) and [console as router](/docs/networking/ports-and-vlans/#console-as-router).
+
+## device [#device]
+
+The virtual AI Key (`UP-AI-KEY`, `0xa5f0`).
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `enabled` | `true` | `KEYSTONE_DEVICE_ENABLED` | Set `false` for a standalone AI-Port-only instance. It disables the virtual AI Key, search database sync, CLIP embeddings and the VLM worker, so the instance needs no PostgreSQL. At least one of `device.enabled` and `aiport.enabled` must be true. |
+| `hostname` | `keystone` | `KEYSTONE_DEVICE_HOSTNAME` | Name the AI Key advertises to Protect |
+| `mac` | empty | `KEYSTONE_DEVICE_MAC` | Auto-generated (unicast Ubiquiti OUI prefix for Protect 7.4.118+ compatibility) and persisted in `state_dir` if blank. Accepts colons or hyphens and must be unicast. Changing it clears stale adoption state so Protect can re-adopt. |
+| `advertise_ip` | empty (auto) | `KEYSTONE_DEVICE_ADVERTISE_IP` | LAN IP advertised to Protect. Auto-detected toward `controller.host` if blank. Set it to the address Protect can reach behind NAT, a LoadBalancer or a dedicated IP. |
+| `bind_host` | `0.0.0.0` | `KEYSTONE_DEVICE_BIND_HOST` | Listen address for the AI Key management port. Also the default for `aiport.bind_host`. |
+| `mgmt_port` | `8080` | `KEYSTONE_DEVICE_MGMT_PORT` | AI Key adoption management HTTPS (`/api/info`, `/api/adopt`, `/api/readopt`) |
+| `discovery_enabled` | `true` | `KEYSTONE_DEVICE_DISCOVERY_ENABLED` | Answer Ubiquiti UDP `10001` discovery. Set `false` on extra instances in the same host network namespace, so only one process owns UDP `10001`, and adopt them by IP. |
+| `discovery_port` | `10001` | — | UDP discovery port |
+| `discovery_controller_port` | `0` | `KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT` | Protect's UDP discovery port for cross-VLAN adoption (on the console: `ss -ulpn \| grep unifi-protect`). While unadopted, Keystone sends periodic unicast discovery packets to it and stops once all enabled targets are adopted. `0` disables. Range `0`–`65535`. Remove it after adopting. |
+| `username` | `ubnt` | `KEYSTONE_DEVICE_USERNAME` | Initial adoption username |
+| `password` | `ubnt` | `KEYSTONE_DEVICE_PASSWORD` | Initial adoption password. Protect rotates it on adoption, after which Keystone rejects factory credentials. A custom value disables the factory `ubnt`/`ui` fallbacks. |
+| `sync_postgres_password` | `false` | `KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD` | Sync the rotated password to PostgreSQL's `unifi-protect` role, which Find Anything on Protect 7.3+ needs. Every installer and image turns it on. |
+| `postgres_admin_url` | empty | `KEYSTONE_DEVICE_POSTGRES_ADMIN_URL` | libpq DSN that `psql` uses for the password sync. The sample config shows `postgresql://postgres:keystone@127.0.0.1:5432/postgres` for the Docker Compose pgvector service. |
+| `psql_path` | empty (`psql` on `PATH`) | `KEYSTONE_DEVICE_PSQL_PATH` | PostgreSQL client executable. `keystone macos setup` sets it to the selected Homebrew cluster's `psql`. |
+| `model`, `sysid`, `firmware_version`, `mgmt_use_tls` | `UP-AI-KEY`, `0xa5f0`, `2.2.8`, `true` | — | Identity Keystone reports to Protect. Leave them at their defaults. |
+
+See [Adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vlans), [ports](/docs/networking/ports-and-vlans/#ports), [Kubernetes and dedicated IPs](/docs/networking/kubernetes-and-dedicated-ips/) and [External PostgreSQL](/docs/networking/external-postgresql/).
+
+## notifier [#notifier]
+
+Webhook and MQTT delivery of captions. Payloads include `identities` and `people`. See [Webhooks and MQTT](/docs/features/dashboard-and-integrations/#webhooks-and-mqtt).
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `webhook_url` | empty | `KEYSTONE_WEBHOOK_URL` | Optional HTTP webhook that receives rich JSON captions and tags |
+| `webhook_headers` | `{}` | — | Extra HTTP headers sent with each webhook request |
+| `mqtt_host` | empty | `KEYSTONE_MQTT_HOST` | Optional MQTT broker. Needs the `mqtt` extra, which the Docker images and `install.sh` include; for a manual install, `pip install -e ".[mqtt]"`. |
+| `mqtt_port` | `1883` | `KEYSTONE_MQTT_PORT` | Broker port |
+| `mqtt_username` | empty | `KEYSTONE_MQTT_USERNAME` | Broker login |
+| `mqtt_password` | empty | `KEYSTONE_MQTT_PASSWORD` | Broker password |
+| `mqtt_topic_prefix` | `keystone` | `KEYSTONE_MQTT_TOPIC_PREFIX` | Messages publish to `<prefix>/events/<camera-id>` |
+
+## web [#web]
+
+The local status dashboard, `/api/status` and Prometheus `/metrics`. See [Dashboard](/docs/features/dashboard-and-integrations/#dashboard) and [Metrics](/docs/features/dashboard-and-integrations/#metrics).
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `enabled` | `true` | `KEYSTONE_WEB_ENABLED` | Serve the dashboard. Disable it, or give each instance a distinct `port`, when several Keystone processes share a host. |
+| `bind_host` | `127.0.0.1` | `KEYSTONE_WEB_BIND_HOST` | Localhost by default, so captions and metadata are not exposed unauthenticated on the LAN. Set `0.0.0.0` only on a trusted management network or behind an authenticating reverse proxy. |
+| `port` | `8088` | `KEYSTONE_WEB_PORT` | Dashboard port |
+| `allowed_clients` | `[]` | `KEYSTONE_WEB_ALLOWED_CLIENTS` | Optional IPs/CIDRs allowed to open the dashboard; other clients get `403` everywhere except `/healthz`. Empty allows any client. Keystone checks the connecting address, so behind a reverse proxy list the proxy and restrict browsers at the proxy. Comma-separated in the variable. |
+
+## cameras [#cameras]
+
+Optional per-camera names, spatial hints and face-scan overrides, keyed by UniFi Protect camera ID (AI Port `name` and `face_scan_rotations` also match a paired camera MAC when `controller.api_key` is not set). Hints help the vision model tell entering from exiting, toward from away from the house, or passing street traffic. Find camera IDs in the Keystone status dashboard or Protect URLs; they also appear as `cam=` in Keystone's event log lines. No environment variable.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `cameras.<camera-id>.name` | empty | Display name. On AI Port cameras, an explicit name here takes precedence over the name from `controller.api_key`. |
+| `cameras.<camera-id>.hint` | empty | Layout hint added to caption prompts for that camera. A plain string value for the camera ID is also read as its hint. |
+| `cameras.<camera-id>.face_scan_rotations` | `[]` | Extra clockwise face-detector angles in degrees (up to 4 integer values in `-180..180`; `0` is ignored) for tilted or ceiling-corner cameras where faces appear sideways in the frame. Multiples of `90` use lossless transposes. Boxes and landmarks map back into original image coordinates before NMS and alignment; person detection, Protect coordinates and other cameras are untouched. See [Tilted or ceiling-corner cameras](/docs/features/face-recognition/#tilted-cameras). |
+
+```yaml title="config.yaml"
+cameras:
+  cam_driveway_gate:
+    name: Driveway Gate
+    hint: "Bottom foreground near the gate leads toward the house; top road is the public street. Moving bottom-to-top is exiting; top-to-bottom is entering; moving across the top is driving past on the street."
+  cam_front_yard:
+    name: Front Yard
+    hint: "House is on the left/foreground; uphill driveway at top-center leads away from the house toward the gate."
+  cam_ceiling_corner:
+    name: Ceiling Corner
+    face_scan_rotations: [90]
+```
+
+## vehicles [#vehicles]
+
+Optional known license-plate mapping: plate to friendly description. Protect LPR forwards raw plate strings without console vehicle names; mapped plates appear naturally in captions ("Alice's sedan pulls into the driveway"). Keystone normalizes each plate to uppercase letters and digits and trims each description to 80 characters. No environment variable.
+
+```yaml title="config.yaml"
+vehicles:
+  ABC1234: "Alice's white sedan"
+```

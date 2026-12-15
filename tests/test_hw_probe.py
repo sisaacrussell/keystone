@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from keystone import doctor, hw_probe, ort_runtime
+from keystone import acceleration, doctor, hw_probe, ort_runtime
 from keystone.acceleration import acceleration_diagnostics
 from keystone.config import AccelerationConfig
 
@@ -177,6 +177,12 @@ def test_vaapi_ffmpeg_initializes_and_caches_result(linux_devices, monkeypatch, 
         assert kwargs["timeout"] == 5 and kwargs["check"]
         assert argv[0] == "ffmpeg"
         assert argv[argv.index("-init_hw_device") + 1] == f"vaapi=va:{device}"
+        assert argv[argv.index("-filter_hw_device") + 1] == "va"
+        assert argv[argv.index("-i") + 1] == "nullsrc=s=64x64"
+        assert argv[argv.index("-vf") + 1] == (
+            "format=nv12,hwupload,scale_vaapi=w=32:h=32:format=nv12,hwdownload,format=nv12"
+        )
+        assert argv[-5:] == ["-frames:v", "1", "-f", "null", "-"]
         if failure == "driver":
             raise subprocess.CalledProcessError(1, argv)
         if failure == "timeout":
@@ -335,6 +341,60 @@ def test_linux_diagnostics_identify_permissions_and_drivers(linux_devices, monke
     assert str(blocked) in hints[0] and f"GID {blocked.stat().st_gid}" in hints[0]
     assert "intel-opencl-icd" in hints[1] and "libze-intel-gpu1" in hints[1]
     assert "intel-media-va-driver" in hints[2] and "mesa-va-drivers" in hints[2]
+    assert "-intel" in hints[2] and "docker-compose.intel.yml" in hints[2]
+
+
+@pytest.mark.parametrize(
+    ("accessible", "expected_hint"),
+    [(False, "missing or not accessible"), (True, "-intel")],
+)
+def test_explicit_vaapi_warning(linux_devices, monkeypatch, accessible, expected_hint):
+    dev, sysfs = linux_devices
+    node = dev / "dri" / "renderD128"
+    if accessible:
+        _render_node(dev, sysfs, node.name, "0x8086")
+    monkeypatch.setattr(hw_probe, "probe_vaapi_ffmpeg", lambda *_: False)
+    config = AccelerationConfig(ffmpeg_hwaccel="vaapi", ffmpeg_device=str(node))
+
+    warning = acceleration.explicit_decode_warning(config, "ffmpeg")
+
+    assert warning is not None
+    for text in ("acceleration.ffmpeg_hwaccel=vaapi", "decode video in software", str(node), expected_hint):
+        assert text in warning
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_hint"),
+    [("videotoolbox", "VideoToolbox requires macOS"), ("vaapi", "VA-API decode requires Linux")],
+)
+def test_explicit_decode_warning_for_unavailable_platform_backend(monkeypatch, mode, expected_hint):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(hw_probe, "probe_videotoolbox", lambda _: False)
+    config = AccelerationConfig(ffmpeg_hwaccel=mode)
+
+    warning = acceleration.explicit_decode_warning(config, "ffmpeg")
+
+    assert warning is not None
+    assert f"acceleration.ffmpeg_hwaccel={mode}" in warning
+    assert "decode video in software" in warning
+    assert expected_hint in warning
+
+
+@pytest.mark.parametrize(("enabled", "mode"), [(True, "auto"), (True, "none"), (False, "vaapi")])
+def test_explicit_decode_warning_skips_unrequested_probe(monkeypatch, enabled, mode):
+    monkeypatch.setattr(hw_probe, "probe_video_decode", lambda *_: pytest.fail("unexpected decode probe"))
+    config = AccelerationConfig(enabled=enabled, ffmpeg_hwaccel=mode)
+
+    assert acceleration.explicit_decode_warning(config, "ffmpeg") is None
+
+
+def test_explicit_decode_warning_skips_available_backend(linux_devices, monkeypatch):
+    dev, sysfs = linux_devices
+    node = _render_node(dev, sysfs, "renderD128", "0x8086")
+    monkeypatch.setattr(hw_probe, "probe_vaapi_ffmpeg", lambda *_: True)
+    config = AccelerationConfig(ffmpeg_hwaccel="vaapi", ffmpeg_device=str(node))
+
+    assert acceleration.explicit_decode_warning(config, "ffmpeg") is None
 
 
 @pytest.mark.parametrize(

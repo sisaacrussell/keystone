@@ -1,0 +1,97 @@
+---
+title: Troubleshooting
+searchTitle: Troubleshooting Keystone for UniFi Protect
+description: Fix common Keystone issues in UniFi Protect, including Find Anything returning nothing, missing AI Summaries on Protect 7.4, adoption errors, VLAN/IPS blocks, port 443 conflicts and GPU resets.
+icon: LifeBuoy
+---
+
+Start by opening Keystone's [status dashboard](/docs/features/dashboard-and-integrations/#dashboard) (`http://127.0.0.1:8088`, or **Open Web UI** in Home Assistant). Every service card tells you immediately whether a feature is **Ready**, **Off / Disabled** (with the exact `config.yaml` key to turn it on), **Off in Protect**, or reporting an error.
+
+On macOS or Linux native installs, you can also run [`keystone doctor`](/docs/reference/cli/#doctor) to check binaries, TLS certificates, PostgreSQL extensions, listeners, controller reachability, and vision endpoints in one pass.
+
+## Find Anything returns no results [#find-anything-empty]
+
+When adoption succeeds and captions work, but searching in Protect's **Find Anything** bar returns nothing, check these four causes in order:
+
+1. **Dashboard shows "Protect can't reach database":** Protect connects to PostgreSQL on `TCP 5432` from its own IP.
+   - **Console is also your router (UDM / UCG on another VLAN):** Protect connects from its gateway address on Keystone's VLAN instead of `controller.host`. Add that VLAN gateway address to `controller.trusted_peers` (`KEYSTONE_CONTROLLER_TRUSTED_PEERS`, or **Trusted peer IPs** in Home Assistant) and rerun setup or restart `keystone-aio` so PostgreSQL's `pg_hba.conf` allows it. See [Console as router](/docs/networking/ports-and-vlans/#console-as-router).
+   - **UniFi Intrusion Prevention (IPS) blocking TCP 5432:** UniFi IPS can silently drop Protect's connections to PostgreSQL with signature **`2010939`** (*"ET SCAN Suspicious inbound to PostgreSQL port 5432"*). Suppress signature `2010939` for Keystone's IP (or exclude Keystone's network from IPS), then restart Keystone so Protect reconnects. See [UniFi IPS](/docs/networking/ports-and-vlans/#ips).
+   - **Docker Desktop / OrbStack NAT:** These runtimes rewrite Protect's source IP to a VM gateway (`192.0.2.1` or `127.0.0.1`), which PostgreSQL rejects. Prefer native Homebrew on macOS or a bridged Linux VM; otherwise add the gateway IP to `KEYSTONE_CONTROLLER_TRUSTED_PEERS`. See [Docker Desktop and OrbStack](/docs/install/docker/#nat).
+2. **Basic Understanding isn't enabled in Protect:** Turn on **Settings → Intelligence → Basic Understanding** (*Basic Object Recognition* on Protect 7.3) and Smart Detections on each camera. See [After adopting in Protect](/docs/after-adoption/#feature-defaults).
+3. **Only old events exist:** By default Keystone indexes new events from adoption onward. Turn on [retroactive backfill](/docs/features/find-anything/#backfill) (`embeddings.retroactive_processing: true`) if you want historical events indexed.
+4. **UNVR G2 Built-in AI Controller or physical AI Key mixed with Keystone:** If Protect splits indexing with a Built-in AI Controller, switch `embeddings.model` to `laion-vit-l-14` (`fp32`) so the vector spaces match. See [Built-in AI Controller](/docs/features/find-anything/#built-in-ai-controller).
+
+## Missing event descriptions or transcripts on Protect 7.4 [#protect-7-4-missing]
+
+UniFi Protect 7.4 merged **Object Indexing**, **AI Summary**, and **Speech to Text** into a single **Settings → Intelligence → Basic Understanding** card. On a fresh adoption, **Basic Understanding** can display **On (All)** even though **AI Summary** and **Speech to Text** are still off underneath.
+
+1. Open **Protect → Settings → Intelligence → Basic Understanding**.
+2. Toggle it **Off**, then back **On**, and click **Apply Changes** — or switch to **Selected Only** and toggle the individual **Object Indexing**, **AI Summary**, and **Speech to Text** icons per camera.
+3. In Protect's event player, click the **NeXT AI Summary** sparkle icon in the player toolbar once to expand saved descriptions (it starts collapsed until clicked).
+4. Check the dashboard's **Vision captions** and **Speech to text** cards to confirm neither reports **Off / Disabled**, **Off in Protect**, or an API error (`401`/`403`/timeout).
+
+See [Protect 7.4 Basic Understanding](/docs/after-adoption/#protect-7-4-basic-understanding) and [Event descriptions](/docs/features/event-descriptions/).
+
+## On-demand AI Summary times out [#ai-summary-timeout]
+
+Protect enforces a hard **15-second** timeout on manual **AI Summary** requests (including queue time, frame extraction, model inference, and callback), compared to 120 seconds for automatic captions.
+
+- Check Keystone's logs for `Job on_demand failed ...: TimeoutError` — the log line breaks down `queued`, `media`, `vlm_wait`, `inference`, and `callback` times so you can see where the 15 seconds went.
+- If `inference` is the bottleneck: switch to a smaller/faster vision model (e.g. `qwen3.5:4b` or built-in `vision.provider: openvino` on an Intel GPU), disable thinking/reasoning (`vision.extra_body: {reasoning_effort: "none"}`), or lower `vision.max_image_side` below `640`.
+
+See [On-demand AI Summary time limit](/docs/features/event-descriptions/#ai-summary-time-limit).
+
+## Keystone does not appear in UniFi Devices [#not-discovered]
+
+Protect discovers an unadopted AI Key exclusively via **UDP port `10001`**.
+
+- **Different VLAN from Protect:** Broadcast discovery doesn't cross VLANs. Either relay UDP `10001` between VLANs or run one-shot `keystone announce --port <PROTECT_UDP_PORT>` while Keystone is running. See [Adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vlans).
+- **macOS (`brew services`) blank host or no discovery replies:** User LaunchAgents can be blocked by macOS Local Network privacy. Switch to system LaunchDaemons with `sudo "$(brew --prefix)/bin/keystone" macos install-daemons` and re-check with `keystone doctor`. See [Local Network privacy on macOS](/docs/install/macos/#local-network-privacy).
+- **Docker without host networking:** Confirm the container uses `network_mode: host` (or `macvlan` / dedicated LAN IP with `KEYSTONE_DEVICE_ADVERTISE_IP` set).
+
+## Offline with `close_code=1006` after upgrading to Protect 7.4.118+ [#protect-7-4-118-mac]
+
+UniFi Protect 7.4.118 and later refuse AI Key and AI Port connections whose MAC address does not use a Ubiquiti OUI prefix. Newer Keystone releases generate Ubiquiti-prefixed MACs automatically for fresh installs and after a reset, but installs adopted on an older Keystone release keep their persisted locally administered MAC until reset.
+
+1. Upgrade Keystone to the latest release (and clear `device.mac` / `aiport.mac` if you previously pinned a non-Ubiquiti MAC).
+2. Stop Keystone, run `keystone reset-adoption --keep-tls-pins --yes` (or pass `--target aikey` / `--target aiport` if only one virtual device needs a new MAC, which also keeps controller TLS pins), and start Keystone again. Platform commands for Docker, Linux/Proxmox, macOS, and Home Assistant are in [Resetting adoption](/docs/after-adoption/#resetting-adoption). Downloaded models, your face gallery, activity history, and search index are preserved.
+3. Adopt the new **AI Key** (and **AI Port**, if enabled) in **UniFi Protect → UniFi Devices**, re-pair any AI Port cameras, and remove the old offline device card(s) in Protect.
+
+## "Connected to another console" or "Reassign this device" [#reset-adoption]
+
+If Protect shows a stale Keystone card with no **Forget / Remove** button (for example after recreating a container without keeping `state_dir`, or moving to a new console), stop Keystone and wipe only its adoption identity while keeping downloaded models, face gallery, and history:
+
+```bash
+# Docker Compose (prefix with sudo on TrueNAS SCALE)
+docker compose stop keystone
+docker compose run --rm keystone reset-adoption --yes
+docker compose up -d
+```
+
+For Linux/Proxmox, macOS LaunchDaemons, and targeted `--target aikey` / `--target aiport` resets, see [Resetting adoption](/docs/after-adoption/#resetting-adoption). If Protect still caches the old MAC card, hard-refresh your browser and restart UniFi Protect.
+
+## Port 443 conflict with the Virtual AI Port (TrueNAS / NAS hosts) [#port-443]
+
+UniFi Protect hardcodes **TCP `443`** for AI Port adoption, `TCP 8080` for AI Key adoption, and `TCP 5432` for Find Anything — changing `aiport.mgmt_port` alone will fail adoption.
+
+- **TrueNAS SCALE:** Either move the TrueNAS Web UI HTTPS port off `443` (e.g. `9443`, leaving HTTP-to-HTTPS redirect off if you host HTTP apps) or run `ghcr.io/seearms/keystone-aio` on its own LAN IP via Docker `macvlan`. See [TrueNAS SCALE](/docs/install/docker/#truenas-scale).
+- **OMV / Synology / Portainer / Kubernetes:** Give `keystone-aio` a dedicated LAN IP (`macvlan`, Multus, or `LoadBalancer` with `externalTrafficPolicy: Local`). See [Kubernetes and dedicated IPs](/docs/networking/kubernetes-and-dedicated-ips/).
+
+## Faces, license plates, or packages stay at 0 [#missing-detections]
+
+- **G6 and AI series cameras:** G6 cameras run face and plate recognition on-camera, so Protect does not send them to the AI Key. Enable recognition in each G6 camera's own Protect settings. (Keystone still matches your local gallery and `vehicles:` map for captions.) See [Supported cameras](/docs/cameras/#common-questions).
+- **License plates on Protect 7.4:** If the dashboard's **License plates** card shows **Off in Protect** even though **Legacy Camera Enhancement → License Plate Recognition** is enabled, switch at least one G4/G5 camera from **On Detect Only** to **All Motion**. See [License plates](/docs/features/license-plates/).
+- **Face Recognition card stuck on "Off" in Protect:** Toggle **Legacy Camera Enhancement → Face Recognition** off in Protect, apply, then turn it back on and apply again. No re-adoption needed.
+- **Packages stay at 0:** The AI Key cannot add Package detection to cameras that don't have it natively. Only paired AI Port cameras (or UniFi cameras with native Package detection) emit package events.
+- **4K+ panoramic third-party camera won't pair with AI Port:** Protect refuses any camera whose main stream exceeds **3840 × 2160** on either axis (including `4096 × 1840` panoramic streams). Lower the camera's main stream resolution to pair it.
+
+## GPU resets, fallback to CPU, or AI Port lag [#gpu-and-performance]
+
+- **Intel Linux `xe` driver GPU resets (`CL_OUT_OF_RESOURCES`):** Keystone enables `GPU_ENABLE_LARGE_ALLOCATIONS=YES` by default and automatically restarts with exit code `75` to recover a lost GPU context (falling back to CPU after 3 resets in 30 minutes to prevent a restart loop). On OpenVINO 2025.4 with multi-GPU or GPU+NPU hosts, set `acceleration.openvino_device: GPU` explicitly. See [Intel GPU resets](/docs/hardware/intel/#gpu-resets).
+- **Older Intel iGPU (Gen 9 / UHD 630) crashes under OpenVINO:** Set `KEYSTONE_ACCEL=cpu` (or `acceleration.provider: cpu`) while keeping VA-API video decode, or switch `ffmpeg_transcode_rc_mode: cqp`. See [Intel GPU / NPU](/docs/hardware/intel/).
+- **AI Port cameras falling behind live video:** If the dashboard's **Virtual AI Port** card warns that a camera is more than 5 seconds behind, enable hardware video decode (`acceleration.ffmpeg_hwaccel: auto`) or apply the Lite AI Port profile (`aiport.detector_variant: yolox_tiny`, `aiport.analyze_max_width: 640`). See [Hardware sizing](/docs/hardware/sizing/#low-memory-tuning).
+- **2–4 GB RAM host (Home Assistant Green, Raspberry Pi, small LXC):** Switch to the Balanced or Lite memory profile (`embeddings.quantization: int8`, `text_model_idle_unload_seconds: 300`, `retroactive_batch_delay_ms: 200`). See [Low-memory tuning](/docs/hardware/sizing/#low-memory-tuning).
+
+<Callout title="Still stuck?">
+Check the [status dashboard](/docs/features/dashboard-and-integrations/#dashboard), run `keystone doctor`, or open an issue on [GitHub](https://github.com/seeARMS/keystone/issues) with your install method, Protect version, and startup logs.
+</Callout>

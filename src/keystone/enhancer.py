@@ -25,6 +25,7 @@ import logging
 import tempfile
 import threading
 import time
+import traceback
 import urllib.request
 from dataclasses import dataclass
 from io import BytesIO
@@ -500,16 +501,25 @@ class FaceEnhancer:
             self._load_plate_sr_locked(allow_openvino=True)
         tensor = np.asarray(img, dtype=np.float32).transpose(2, 0, 1)[None] / 255.0
         feeds = {"input": np.ascontiguousarray(tensor)}
+        fallback_error: str | None = None
         try:
             output = self._sr_session.run(None, feeds)[0]
         except Exception as exc:
             # Some OpenVINO devices compile dynamic shapes only on their first run.
             if not self.sr_provider.startswith(OPENVINO_EP):
                 raise
-            LOG.warning("OpenVINO plate SR inference failed; retrying on CPU", exc_info=True)
+            LOG.warning(
+                "OpenVINO plate SR inference failed; retrying on CPU\n%s",
+                traceback.format_exc().rstrip(),
+            )
+            fallback_error = f"Inference failed: {exc}"
+        if fallback_error is not None:
             requested = self._sr_session.requested_provider
+            # Exit the except block before clearing the session so its traceback frame
+            # doesn't keep the failed OpenVINO session alive while CPU loads.
+            self._sr_session = None
             self._load_plate_sr_locked(allow_openvino=False)
-            self._sr_session.record_cpu_fallback(requested, f"Inference failed: {exc}")
+            self._sr_session.record_cpu_fallback(requested, fallback_error)
             output = self._sr_session.run(None, feeds)[0]
         if output.shape != (1, 3, img.height * 4, img.width * 4) or not np.isfinite(output).all():
             raise ValueError("Invalid plate super-resolution output")
