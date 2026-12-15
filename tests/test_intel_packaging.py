@@ -15,6 +15,7 @@ def test_intel_image_is_opt_in(dockerfile):
     assert stages == [
         ("python:3.12-slim-trixie", "runtime"),
         ("runtime", "cuda"),
+        ("runtime", "cuda12"),
         ("runtime", "intel"),
         ("runtime", "cpu"),
     ]
@@ -116,9 +117,14 @@ def test_cuda_build_reads_the_amd64_image_cache_and_exports_none():
 
 
 @pytest.mark.parametrize("dockerfile", ["Dockerfile", "docker/Dockerfile.aio"])
-def test_cuda_stage_installs_gpu_wheels_and_leaves_provider_choice_to_the_user(dockerfile):
+@pytest.mark.parametrize("target", ["cuda", "cuda12"])
+def test_cuda_stage_installs_gpu_wheels_and_leaves_provider_choice_to_the_user(dockerfile, target):
     contents = (ROOT / dockerfile).read_text()
-    cuda = contents.split("FROM runtime AS cuda\n", 1)[1].partition("\nFROM ")[0]
+    cuda = contents.split(f"FROM runtime AS {target}\n", 1)[1].partition("\nFROM ")[0]
+    requirements = f"docker/{target}-requirements.txt"
+    assert f"source={requirements}," in cuda
+    assert f"!{requirements}" in (ROOT / ".dockerignore").read_text().splitlines()
+    assert (ROOT / requirements).is_file()
     assert "pip uninstall -y onnxruntime" in cuda
     assert "-r /tmp/cuda-requirements.txt" in cuda
     assert "ldconfig" in cuda

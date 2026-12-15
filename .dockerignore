@@ -8,6 +8,7 @@
 !docker/postgres-entrypoint.sh
 !docker/Dockerfile.aio
 !docker/cuda-requirements.txt
+!docker/cuda12-requirements.txt
 !docker/install-intel.sh
 !docker/aio-entrypoint.sh
 !config.example.yaml
