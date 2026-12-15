@@ -855,7 +855,7 @@ async def test_final_review_reconnect_and_intentional_restart(monkeypatch):
 
     monkeypatch.setattr(first, "send_bytes", reset)
     mock_connector = MagicMock()
-    monkeypatch.setattr("keystone.search.PinnedTCPConnector", mock_connector)
+    monkeypatch.setattr("keystone.search.ControllerTCPConnector", mock_connector)
     session = MagicMock(closed=False, close=AsyncMock())
     replacement = MagicMock(closed=False, close=AsyncMock())
     media_session = MagicMock(closed=False, close=AsyncMock())

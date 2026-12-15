@@ -38,7 +38,7 @@ from .config import (
 )
 from .macos_metrics import memory_percent
 from .postgres import build_psql_command, run_psql
-from .tls import PinnedTCPConnector
+from .tls import ControllerTCPConnector
 from .ucp4 import (
     MAX_RECORD_BYTES,
     UCP4Error,
@@ -218,7 +218,7 @@ class ControlService:
         store: DeviceStateStore,
         *,
         client_ssl_context: ssl.SSLContext,
-        expected_fingerprint: str,
+        expected_fingerprint: str | None,
         job_handler: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
         queue_status: Callable[[], dict[str, int]],
         on_adopted: Callable[[], Awaitable[None]] | None = None,
@@ -565,9 +565,10 @@ class ControlService:
             return
         self._stopping = False
         self._reannounce = False
-        connector = PinnedTCPConnector(
+        connector = ControllerTCPConnector(
             ssl_context=self.client_ssl_context,
             expected_fingerprint=self.expected_fingerprint,
+            ca_hostname=self.config.controller.ca_hostname("control"),
         )
         self._session = aiohttp.ClientSession(
             connector=connector,

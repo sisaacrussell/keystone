@@ -201,7 +201,7 @@ keystone run -c "$(brew --prefix)/etc/keystone/config.yaml"
 
 ## trust [#trust]
 
-Fetches the TLS certificate of each Protect channel Keystone uses and prints its SHA-256 fingerprint as `control (192.0.2.10:7442) SHA-256: ...`. With `--pin` it saves each fingerprint to `<state_dir>/controller-<channel>.sha256`, so the daemon trusts exactly that certificate. By default Keystone pins on first use instead (`controller.auto_pin_tls: true`).
+Fetches the TLS certificate of each Protect channel Keystone uses and prints its SHA-256 fingerprint as `control (192.0.2.10:7442) SHA-256: ...`. For [CA channels](/docs/reference/configuration/core/#renewable-certificates), the command verifies the chain and hostname and leaves pin files untouched, even with `--pin`. An explicit fingerprint selects pin verification for that channel. For pinned channels, `--pin` saves each fingerprint to `<state_dir>/controller-<channel>.sha256`, so the daemon trusts exactly that certificate. By default Keystone pins on first use instead (`controller.auto_pin_tls: true`).
 
 ```text
 keystone trust [-c CONFIG] [--pin] [--control-fingerprint SHA256] [--search-fingerprint SHA256] [--api-fingerprint SHA256]

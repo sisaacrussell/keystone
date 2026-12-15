@@ -110,9 +110,10 @@ from .onvif_discovery import discover_events
 from .onvif_events import MAX_NOTIFICATION_AGE_MS, listen_motion
 from .onvif_substream import discover_onvif_substream
 from .tls import (
-    PinnedTCPConnector,
+    ControllerTCPConnector,
     build_client_ssl_context,
     build_server_ssl_context,
+    controller_context,
     ensure_device_certificate,
     load_or_pin_fingerprint,
 )
@@ -211,11 +212,12 @@ async def poll_protect_camera_names(
         port=PROTECT_API_PORT,
         path="/proxy/protect/integration/v1/cameras",
     )
-    fingerprint = None
+    ca_hostname = controller.ca_hostname("api")
+    api_ssl = controller_context(verify_ca=True) if ca_hostname else None
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
         while True:
             try:
-                if fingerprint is None:
+                if api_ssl is None:
                     digest, _ = await asyncio.to_thread(
                         load_or_pin_fingerprint,
                         config.state_dir,
@@ -225,11 +227,12 @@ async def poll_protect_camera_names(
                         configured_fingerprint=controller.api_fingerprint,
                         auto_pin=controller.auto_pin_tls,
                     )
-                    fingerprint = aiohttp.Fingerprint(bytes.fromhex(digest))
+                    api_ssl = aiohttp.Fingerprint(bytes.fromhex(digest))
                 async with session.get(
                     url,
                     headers={"X-API-KEY": controller.api_key},
-                    ssl=fingerprint,
+                    ssl=api_ssl,
+                    server_hostname=ca_hostname,
                     allow_redirects=False,
                 ) as response:
                     if response.status != 200:
@@ -932,7 +935,7 @@ class AiPortService:
         self,
         config: Config,
         *,
-        expected_fingerprint: str,
+        expected_fingerprint: str | None,
         detector: YoloxDetector | None = None,
         audio_vad: SileroVadDetector | None = None,
         audio_classifier: YamnetAudioClassifier | None = None,
@@ -1580,7 +1583,9 @@ class AiPortService:
         cert_path, key_path = ensure_device_certificate(
             self.state_dir, self.mac, self.advertise_ip
         )
-        self._client_ssl = build_client_ssl_context(cert_path, key_path)
+        self._client_ssl = build_client_ssl_context(
+            cert_path, key_path, verify_ca=bool(self.config.controller.ca_hostname("control"))
+        )
         self._server_ssl = (
             build_server_ssl_context(cert_path, key_path)
             if self.config.aiport.mgmt_use_tls
@@ -1662,17 +1667,19 @@ class AiPortService:
             self.config.aiport.model,
         )
 
-        connector = PinnedTCPConnector(
+        connector = ControllerTCPConnector(
             ssl_context=self._client_ssl,
             expected_fingerprint=self.expected_fingerprint,
+            ca_hostname=self.config.controller.ca_hostname("control"),
         )
         self._session = aiohttp.ClientSession(
             connector=connector,
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=15),
         )
-        upload_connector = PinnedTCPConnector(
+        upload_connector = ControllerTCPConnector(
             ssl_context=self._client_ssl,
             expected_fingerprint=self.expected_fingerprint,
+            ca_hostname=self.config.controller.ca_hostname("control"),
         )
         self._upload_session = aiohttp.ClientSession(
             connector=upload_connector,
@@ -2511,6 +2518,7 @@ class AiPortService:
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
             expected_fingerprint=self.expected_fingerprint,
+            ca_hostname=self.config.controller.ca_hostname("control"),
             clock_offset_ms=lambda: self._clock_offset_ms,
             camera_clock=self._uses_camera_clock(cam),
             local_consumers_wanted=local_consumers_wanted,
@@ -2545,6 +2553,7 @@ class AiPortService:
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
             expected_fingerprint=self.expected_fingerprint,
+            ca_hostname=self.config.controller.ca_hostname("control"),
             clock_offset_ms=lambda: self._clock_offset_ms,
             camera_clock=False,
             max_consecutive_failures=3,
