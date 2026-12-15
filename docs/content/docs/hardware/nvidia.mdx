@@ -22,6 +22,21 @@ It was tested on a DGX Spark (Linux ARM64) and on an RTX 3070 (Linux x86-64) wit
 
 CUDA needs an explicit `acceleration.provider: cuda` (or `KEYSTONE_ACCEL_PROVIDER=cuda`). With `provider: auto`, every model stays on the CPU.
 
+## Pascal builds for this fork [#pascal]
+
+The stock `cuda` target uses CUDA 13. For a Pascal GPU, build the fork's separate `cuda12` target on Linux amd64.
+Use a CUDA 12.8-compatible host driver and the NVIDIA Container Toolkit. From the fork checkout, choose one image.
+
+```bash
+# Standard image
+docker build --target cuda12 -t keystone:cuda12 .
+# All-in-one image with PostgreSQL
+docker build -f docker/Dockerfile.aio --target cuda12 -t keystone-aio:cuda12 .
+```
+
+Select the local image and set `KEYSTONE_ACCEL_PROVIDER=cuda`. The fork's pull request checks load both images locally on the runner.
+They check library loading and dependencies. They do not publish images or test inference on a physical GPU.
+
 ## Docker Compose [#docker-compose]
 
 On a Linux amd64 host, run these commands in your Keystone Compose directory to pull the prebuilt CUDA image:
