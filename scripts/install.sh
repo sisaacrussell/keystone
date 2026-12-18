@@ -451,24 +451,77 @@ PY
   printf '%s\n' "$contents" | write_if_changed "$CONFIG" 0640 root:keystone
 }
 
-install_keystone_cuda() (
-  local pip="$VENV/bin/pip" cuda_requirements="$SRC_DIR/docker/cuda-requirements.txt"
-  local requirements requirement gpu_version wheel_dir=""
-  local app_args=() cuda_args=() conflicts=(onnxruntime onnxruntime-gpu)
+keystone_app_requirements_without_onnxruntime() {
   # Keystone's standard dependency is the CPU wheel. Read the remaining requirements
   # from the selected ref so pip never overlays CPU files onto the installed GPU wheel.
-  requirements=$("$VENV/bin/python" - "$SRC_DIR/pyproject.toml" <<'PY'
+  "$VENV/bin/python" - "$SRC_DIR/pyproject.toml" <<'PY'
 import re
 import sys
 import tomllib
 
 with open(sys.argv[1], "rb") as file:
     project = tomllib.load(file)["project"]
-for requirement in project["dependencies"] + project["optional-dependencies"]["mqtt"]:
+for requirement in project["dependencies"] + project.get("optional-dependencies", {}).get("mqtt", []):
     if not re.match(r"onnxruntime(?=$|[\s\[<>=!~;@])", requirement, re.IGNORECASE):
         print(requirement)
 PY
+}
+
+pip_uninstall_installed() {
+  local pip=$1 package
+  shift
+  local installed=()
+  for package in "$@"; do
+    if "$pip" show "$package" >/dev/null 2>&1; then
+      installed+=("$package")
+    fi
+  done
+  if [ "${#installed[@]}" -gt 0 ]; then
+    "$pip" uninstall -y --quiet "${installed[@]}"
+  fi
+}
+
+install_keystone_intel() (
+  local pip="$VENV/bin/pip" requirements requirement tmp_root="${TMPDIR:-/tmp}" wheel_dir
+  local app_args=() openvino_args=() app_wheels conflicts=(keystone)
+  requirements=$(keystone_app_requirements_without_onnxruntime)
+  while IFS= read -r requirement; do app_args+=("$requirement"); done <<<"$requirements"
+  requirements=$("$VENV/bin/python" - "$SRC_DIR/pyproject.toml" <<'PY'
+import sys
+import tomllib
+
+with open(sys.argv[1], "rb") as file:
+    print(*tomllib.load(file)["project"]["optional-dependencies"]["openvino"], sep="\n")
+PY
   )
+  while IFS= read -r requirement; do openvino_args+=("$requirement"); done <<<"$requirements"
+
+  wheel_dir=$(mktemp -d "${tmp_root%/}/keystone.XXXXXXXXXX")
+  trap 'rm -rf "$wheel_dir"' EXIT
+  # Resolve OpenVINO and the app dependencies together before touching the venv.
+  "$pip" wheel --quiet --disable-pip-version-check --wheel-dir "$wheel_dir" "${openvino_args[@]}" "${app_args[@]}" ||
+    die "Could not download OpenVINO packages for $("$VENV/bin/python" --version 2>&1); keeping the installed runtime. Re-run with KEYSTONE_ACCEL=cpu to install without OpenVINO."
+  "$pip" wheel --quiet --disable-pip-version-check --wheel-dir "$wheel_dir" --no-deps "$SRC_DIR" ||
+    die "Could not prepare Keystone; keeping the installed runtime."
+  app_wheels=("$wheel_dir"/keystone-*.whl)
+  [ -f "${app_wheels[0]}" ] || die "Could not find the staged Keystone wheel; keeping the installed runtime."
+
+  if "$pip" show onnxruntime onnxruntime-gpu >/dev/null 2>&1; then
+    # Removing either conflicting wheel can delete files shared with OpenVINO.
+    conflicts+=(onnxruntime onnxruntime-gpu onnxruntime-openvino)
+  fi
+  # Put Keystone back last so pip doesn't check its CPU requirement while installing GPU dependencies.
+  pip_uninstall_installed "$pip" "${conflicts[@]}"
+  "$pip" install --quiet --disable-pip-version-check --no-index --find-links "$wheel_dir" "${app_args[@]}" "${openvino_args[@]}"
+  "$pip" install --quiet --disable-pip-version-check --no-index --no-deps "${app_wheels[0]}"
+)
+
+install_keystone_cuda() (
+  local pip="$VENV/bin/pip" cuda_requirements="$SRC_DIR/docker/cuda-requirements.txt"
+  local requirements requirement gpu_version tmp_root="${TMPDIR:-/tmp}" wheel_dir app_dir cuda_dir
+  local app_args=() cuda_args=() app_wheels conflicts=(onnxruntime onnxruntime-gpu)
+  local uninstall=(keystone)
+  requirements=$(keystone_app_requirements_without_onnxruntime)
   while IFS= read -r requirement; do app_args+=("$requirement"); done <<<"$requirements"
 
   if [ "${KEYSTONE_ACCEL:-}" = cuda ]; then
@@ -480,26 +533,40 @@ PY
     gpu_version=$("$VENV/bin/python" -I -c 'from importlib.metadata import version; print(version("onnxruntime-gpu"))')
     cuda_args=(--no-deps "onnxruntime-gpu==$gpu_version")
   fi
+  wheel_dir=$(mktemp -d "${tmp_root%/}/keystone.XXXXXXXXXX")
+  trap 'rm -rf "$wheel_dir"' EXIT
+  app_dir="$wheel_dir/app"
+  cuda_dir="$wheel_dir/cuda"
   if [ "${#cuda_args[@]}" -gt 0 ]; then
-    wheel_dir=$(mktemp -d)
-    trap 'rm -rf "$wheel_dir"' EXIT
-    "$pip" download --quiet --disable-pip-version-check --only-binary=:all: --dest "$wheel_dir" "${cuda_args[@]}" ||
+    "$pip" download --quiet --disable-pip-version-check --only-binary=:all: --dest "$cuda_dir" "${cuda_args[@]}" ||
       die "Could not download CUDA packages for $("$VENV/bin/python" --version 2>&1); keeping the installed runtime."
-  fi
-  "$pip" install --quiet --disable-pip-version-check "${app_args[@]}"
-  "$pip" install --quiet --disable-pip-version-check --upgrade --no-deps "$SRC_DIR"
-  if [ -n "$wheel_dir" ]; then
     # The wheels own the same module. Clear conflicting records before reinstalling.
-    "$pip" uninstall -y "${conflicts[@]}"
-    "$pip" install --quiet --disable-pip-version-check --no-index --find-links "$wheel_dir" "${cuda_args[@]}"
+    uninstall+=("${conflicts[@]}")
   fi
+  "$pip" wheel --quiet --disable-pip-version-check --wheel-dir "$app_dir" "${app_args[@]}" ||
+    die "Could not prepare Keystone dependencies; keeping the installed runtime."
+  "$pip" wheel --quiet --disable-pip-version-check --wheel-dir "$app_dir" --no-deps "$SRC_DIR" ||
+    die "Could not prepare Keystone; keeping the installed runtime."
+  app_wheels=("$app_dir"/keystone-*.whl)
+  [ -f "${app_wheels[0]}" ] || die "Could not find the staged Keystone wheel; keeping the installed runtime."
+
+  pip_uninstall_installed "$pip" "${uninstall[@]}"
+  "$pip" install --quiet --disable-pip-version-check --no-index --find-links "$app_dir" "${app_args[@]}"
+  if [ "${#cuda_args[@]}" -gt 0 ]; then
+    "$pip" install --quiet --disable-pip-version-check --no-index --find-links "$cuda_dir" "${cuda_args[@]}"
+  fi
+  "$pip" install --quiet --disable-pip-version-check --no-index --no-deps "${app_wheels[0]}"
 )
 
 install_keystone_packages() (
-  local pip="$VENV/bin/pip" requirements requirement wheel_dir=""
-  local openvino_args=() app_args=(--upgrade "${SRC_DIR}[mqtt]") app_wheels
+  local pip="$VENV/bin/pip" wheel_dir=""
+  local app_args=(--upgrade "${SRC_DIR}[mqtt]") app_wheels
   if [ "$accel_mode" = cuda ]; then
     install_keystone_cuda
+    return
+  fi
+  if [ "$accel_mode" = intel ]; then
+    install_keystone_intel
     return
   fi
   trap '[ -z "$wheel_dir" ] || rm -rf "$wheel_dir"' EXIT
@@ -511,17 +578,7 @@ install_keystone_packages() (
     [ -f "${app_wheels[0]}" ] || die "Could not find the staged Keystone wheel; keeping the installed runtime."
     app_args=(--upgrade --no-index --find-links "$wheel_dir" "${app_wheels[0]}[mqtt]")
   fi
-  if [ "$accel_mode" = intel ]; then
-    requirements=$("$VENV/bin/python" - "$SRC_DIR/pyproject.toml" <<'PY'
-import sys
-import tomllib
-
-with open(sys.argv[1], "rb") as file:
-    print(*tomllib.load(file)["project"]["optional-dependencies"]["openvino"], sep="\n")
-PY
-    )
-    while IFS= read -r requirement; do openvino_args+=("$requirement"); done <<<"$requirements"
-  elif [ "$has_openvino" = true ]; then
+  if [ "$has_openvino" = true ]; then
     # Either onnxruntime wheel's uninstall can remove files owned by the other;
     # also remove standalone OpenVINO packages so stale probes/telemetry don't linger.
     "$pip" uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry openvino-genai openvino-tokenizers
@@ -535,16 +592,6 @@ PY
     "$pip" uninstall -y keystone onnxruntime onnxruntime-gpu
   fi
   "$pip" install --quiet --disable-pip-version-check "${app_args[@]}"
-  if [ "$accel_mode" = intel ]; then
-    # Download OpenVINO wheels first so a missing wheel (e.g. unsupported Python version)
-    # never leaves the environment without the working CPU onnxruntime wheel.
-    wheel_dir=${wheel_dir:-$(mktemp -d)}
-    "$pip" download --quiet --disable-pip-version-check --dest "$wheel_dir" "${openvino_args[@]}" ||
-      die "Could not download OpenVINO packages for $("$VENV/bin/python" --version 2>&1); keeping the installed CPU runtime. Re-run with KEYSTONE_ACCEL=cpu to install without OpenVINO."
-    # Removing the CPU wheel deletes shared files even when OpenVINO is already installed.
-    "$pip" uninstall -y onnxruntime
-    "$pip" install --quiet --disable-pip-version-check --no-index --find-links "$wheel_dir" --force-reinstall "${openvino_args[@]}"
-  fi
 )
 
 apt_has_candidate() {

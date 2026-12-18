@@ -250,7 +250,7 @@ What it checks:
 - **PostgreSQL** (AI Key with `device.sync_postgres_password: true`): the `psql` executable, TLS 1.2 or newer, that the configured login can rotate the Protect login (in a transaction that is rolled back), and that the database has `vector`, `pg_trgm` and `intarray`. In `keystone-aio` external mode (`KEYSTONE_POSTGRES_HOST` set) it checks the external server. Without password sync it prints `PostgreSQL password sync disabled`; with the AI Key off it prints `AI Key disabled (AI-Port-only mode)`.
 - **Protect reachability:** TCP connections to `controller.host` on the control (`7442`), search (`7443`, AI Key with `embeddings` on) and media (`7444`) ports.
 - **Vision:** the Ollama API when `vision.provider: ollama`. With `vision.provider: openvino`, that OpenVINO GenAI is installed and the local model is on disk or will download on first use.
-- **Listeners:** whether the AI Key management port, the AI Port port, UDP discovery and the dashboard port can be bound. A port that a running Keystone already holds reports as unavailable or in use. It warns when `aiport.mgmt_port` is not `443`, because UniFi Protect hardcodes TCP `443` for adoption unless redirected.
+- **Listeners:** whether the AI Key management port, the AI Port port, UDP discovery and the dashboard port can be bound. A port that a running Keystone already holds reports as unavailable or in use. It warns when `aiport.mgmt_port` is not `443` (UniFi Protect hardcodes TCP `443` for HTTPS adoption unless redirected), and when `aiport.firmware_version` is missing, unrecognized, or below `4.9.2` (older versions fall back to HTTP on TCP `80`).
 - **UDP discovery counters** (needs the dashboard enabled): datagrams received, reply attempts, direct unicast announces and socket errors since startup, read from the running daemon. It warns when nothing was answered and a device is still unadopted.
 - **macOS:** power settings (`pmset -g custom`) and the application firewall state.
 
@@ -275,7 +275,7 @@ keystone announce [-c CONFIG] [--host HOST] [--port PORT] [--target {all,aikey,a
 | `--port` | `device.discovery_controller_port` | Protect's UDP discovery port (on the console: `ss -ulpn \| grep unifi-protect`) |
 | `--target` | `all` | Which enabled device(s) to announce: `all`, `aikey` or `aiport` |
 
-To find the port, SSH into your Protect console and run `ss -ulpn | grep unifi-protect`. Use the non-loopback UDP port in the local address column (for example `*:54321` → `54321`). The port changes if `unifi-protect` restarts. Allow UDP from Keystone to Protect on that port.
+To find the port, SSH into your Protect console and run `ss -ulpn | grep unifi-protect`. Use the non-loopback UDP port in the local address column (for example `*:54321` → `54321`). The port changes if `unifi-protect` restarts. Allow UDP from Keystone to Protect on that port. `announce` binds its source port to `device.discovery_port` (UDP `10001` by default) so it matches the running daemon; if it cannot bind that port, it logs a warning and falls back to an ephemeral source port.
 
 For each device, `announce` prints a line such as `Sent v1 discovery announce for keystone (UP-AI-KEY, MAC=..., IP=..., adopted=False) to 192.0.2.10:54321`. Check that it shows your Protect console's IP and UDP port. It exits with status `1` when no port is set, when the requested target is disabled in config, or when no persisted MAC exists yet (`Start Keystone first so it generates its identity and listens for adoption.`).
 
@@ -328,6 +328,7 @@ Files it removes:
 | `all` without `--keep-tls-pins` | `controller-control.sha256`, `controller-control.pem`, `controller-search.sha256`, `controller-search.pem`, `controller-api.sha256`, `controller-api.pem` |
 
 - Without `--yes`, it lists the files and asks `Proceed? [y/N]:`. In a non-interactive shell it exits with status `1` and asks for `--yes` or `--dry-run`.
+- If the state directory doesn't exist, it exits with status `1`. Pass `--state-dir` with the directory Keystone uses.
 - It refuses to modify a symlinked state directory, `aiport` directory or state file.
 - If `device.mac` or `aiport.mac` is set in the config, it warns that the MAC stays pinned. Clear or change it if you need a fresh MAC.
 - If `controller.auto_pin_tls` is `false` and a needed fingerprint is not configured, it tells you to run `keystone trust --pin` before starting Keystone.

@@ -434,6 +434,61 @@ def test_doctor_aiport_only_and_linux_port_443_diagnostics(
     assert "Protect hardcodes TCP 443" in out
 
 
+@pytest.mark.parametrize(
+    ("firmware", "expect_warning"),
+    [
+        ("4.8.0", True),
+        ("not a version", True),
+        ("", True),
+        ("4.9", True),
+        (5.0, True),
+        ("4.9.2", False),
+        ("5.0.0", False),
+        (" V4.9.2-build.1 ", False),
+        ("v5.0", False),
+    ],
+)
+def test_doctor_warns_when_aiport_firmware_cannot_adopt_over_https(
+    firmware: str,
+    expect_warning: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "controller": {"host": "127.0.0.1"},
+                "device": {"enabled": False, "discovery_enabled": False},
+                "aiport": {"enabled": True, "firmware_version": firmware},
+                "web": {"enabled": False},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(doctor, "_probe_process", lambda *_a, **_kw: "ok")
+    monkeypatch.setattr(doctor, "_tcp_open", lambda *_a: True)
+    monkeypatch.setattr(doctor, "_listener", lambda *_a: None)
+
+    assert doctor.command(str(cfg_path)) == 0
+    warnings = [
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("WARN") and "firmware_version" in line
+    ]
+    if expect_warning:
+        assert len(warnings) == 1
+        (warning,) = warnings
+        assert "aiport.firmware_version" in warning
+        assert repr(firmware) in warning
+        assert "4.9.2" in warning
+        assert "HTTPS on TCP 443" in warning
+        assert "HTTP on TCP 80" in warning
+    else:
+        assert not warnings
+
+
 def test_doctor_listener_linux_permission_error_and_proc_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):

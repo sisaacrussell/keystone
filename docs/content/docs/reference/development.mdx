@@ -45,12 +45,18 @@ pytest -q
 
 The package also runs as a stateless HTTP server for hosts that call it over the network. `POST /v1/analyze` takes a perception request (frames as `image_base64` or `media_url`) and returns the same JSON as the webhook [`perception` field](/docs/features/dashboard-and-integrations/). `GET /healthz` reports the engine version, the vision model and the detectors and embedders the server can use.
 
+If a requested local detector or embedder fails on its own, for example an ONNX model that can't run on this CPU, the server describes the frames again without local models. It returns `200`, lists the requested adapters the result went without in `"degraded"` (for example `["detector", "embedder"]`), and sends the same list comma-separated in the `X-Perception-Degraded` header. Such a result has no wildlife crop matches, and its only detections are the boxes the request supplied in `frames[].boxes`. Both indicators are absent when every requested adapter ran. Other failures don't fall back:
+
+- `400`: a malformed request, unreadable frames or an unavailable adapter.
+- `502`: a failed vision model call or media fetch.
+- `500`: anything else. The error names only the exception class.
+
 ```sh
 # No ONNX: frame differencing or Workers AI DETR, with a hosted vision model
 PERCEPTION_VLM_PROVIDER=workers-ai CLOUDFLARE_ACCOUNT_ID=<account> CLOUDFLARE_API_TOKEN=<token> \
   python -m keystone_perception.server --host 127.0.0.1 --port 8799
 
-# Also local YOLOX and CLIP: run it from a Keystone install, which provides the model loaders
+# Also local YOLOX and CLIP: pip install 'keystone-perception[onnx]' registers the loaders
 PERCEPTION_MODEL_DIR=/path/to/models python -m keystone_perception.server --port 8799
 ```
 
@@ -63,8 +69,13 @@ PERCEPTION_MODEL_DIR=/path/to/models python -m keystone_perception.server --port
 | `PERCEPTION_DETR_BASE_URL`, `PERCEPTION_EMBED_BASE_URL` | Optional proxies for Workers AI detection and embedding calls |
 | `PERCEPTION_EMBED_MODEL` | A Workers AI multimodal embedding model, for the `workers_ai` embedder |
 | `PERCEPTION_MODEL_DIR` | Where the `yolox` detector and `clip` embedder download their weights |
-| `PERCEPTION_CACHE_DIR` | Optional writable directory for normalized wildlife prompts and optimized ONNX graphs. Use a trusted volume local to the host. Unavailable caches fall back to normal inference. |
+| `PERCEPTION_CACHE_DIR` | Optional writable directory for normalized wildlife prompts and optimized ONNX graphs. Use a trusted volume local to the host. Unavailable caches fall back to normal inference. Optimized graphs are kept per CPU instruction set, and a cached CPU graph that can't run on this host is rebuilt. |
 | `PERCEPTION_PRELOAD` | Comma-separated adapters to warm in the background at startup, for example `yolox,clip` or `yolox,workers_ai`. Empty by default. |
+| `PERCEPTION_YOLOX_VARIANT` | `yolox_tiny`, `yolox_s`, `yolox_m` (default) or `yolox_l`. `yolox_s` uses about half the CPU of `yolox_m`. |
+| `PERCEPTION_ORT_THREADS` | ONNX Runtime threads for each of the `yolox` and `clip` models (default `2`). Use `1` on a one-vCPU container. |
+| `PERCEPTION_ORT_SPINNING` | `0` stops idle ONNX Runtime threads from busy-waiting. Defaults to `0` with one thread and `1` otherwise. |
+| `PERCEPTION_MAX_CONCURRENT_ANALYSES` | How many requests can run detection or crop embedding at once (default `0`, no limit). Vision model calls are not limited. A request whose client disconnects keeps its slot until its inference finishes. |
+| `PERCEPTION_TILE_MAX_FRAMES` | How many frames of an animal event get the 2×2 tiled detector pass for small animals, nearest the middle of the event (default `2`, `0` turns it off). Each frame adds four detector passes. |
 | `PERCEPTION_WILDLIFE_MIN_SCORE` | Minimum cosine score (default `0.25`) |
 | `PERCEPTION_WILDLIFE_MIN_BG_MARGIN` | Minimum lead over background prompts (default `0.04`) |
 | `PERCEPTION_WILDLIFE_MIN_SPECIES_MARGIN` | Minimum lead over the next species (default `0.02`) |
@@ -87,7 +98,7 @@ A successful response includes elapsed milliseconds per adapter and the configur
 
 Animal boxes retain `label: "animal"` and may include a COCO `subclass`. A score of at least 0.45 can corroborate a matching visual identification. A dog box alone cannot identify a dog since the detector can also use that label for wild canids.
 
-Each request picks its `mode` (`live_fast` for one still, `full`, or `vehicle_delta` to compare the first and last frames), `options.detector` (`none`, `motion_diff`, `workers_ai_detr`, `yolox`) and `options.embedder` (`none`, `workers_ai`, `clip`). `options.redact_pii` keeps plates and phone numbers out of the caption, headline and tags. `options.language` (for example `fr`) and `options.frame_layout` (`separate`, `strip`, `hybrid`) apply to that request only. A `full` request sends at most three frames, spread from the first to the last. `docker/Dockerfile.perception` builds the server image without ONNX Runtime; pass `--build-arg WITH_ONNX=1` to include it with the YOLOX and CLIP loaders.
+Each request picks its `mode` (`live_fast` for one still, `full`, or `vehicle_delta` to compare the first and last frames), `options.detector` (`none`, `motion_diff`, `workers_ai_detr`, `yolox`) and `options.embedder` (`none`, `workers_ai`, `clip`). `options.redact_pii` keeps plates and phone numbers out of the caption, headline and tags. `options.language` (for example `fr`) and `options.frame_layout` (`separate`, `strip`, `hybrid`) apply to that request only. A `full` request sends at most three frames, spread from the first to the last. `docker/Dockerfile.perception` builds the server image without ONNX Runtime; pass `--build-arg WITH_ONNX=1` to install the `[onnx]` extra, which adds the YOLOX and int8 CLIP loaders. The image does not install the Keystone application.
 
 To run Keystone against your own Protect controller, follow the [manual Python install](/docs/install/manual-python/) to create a local configuration, pin the controller certificate and start the service.
 

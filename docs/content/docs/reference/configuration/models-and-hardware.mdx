@@ -29,11 +29,61 @@ Hardware acceleration for ONNX Runtime inference and AI Port FFmpeg decode. Inst
 | `ffmpeg_transcode` | `auto` | `KEYSTONE_ACCEL_FFMPEG_TRANSCODE` | AI Port H.265 relay encoder: `auto`, `none` or `vaapi`. See [VA-API transcoding](/docs/hardware/intel/#va-api-transcoding). |
 | `ffmpeg_transcode_rc_mode` | `bitrate` | `KEYSTONE_ACCEL_FFMPEG_TRANSCODE_RC_MODE` | `bitrate` (8 Mbps target, 12 Mbps maximum) or `cqp` (constant QP from the first attempt). With `bitrate`, the relay retries with CQP automatically when FFmpeg reports that the driver's supported modes don't fit and lists CQP. See [Rate control](/docs/hardware/intel/#rate-control). |
 | `ffmpeg_transcode_qp` | `26` | `KEYSTONE_ACCEL_FFMPEG_TRANSCODE_QP` | Integer from `1` to `51`, used with `cqp` and by the automatic CQP retry. Lower values keep more detail and make larger recordings. |
-| `restart_on_gpu_loss` | `true` | — | If the GPU context is lost (for example an Intel xe engine reset), every GPU model keeps failing until Keystone restarts. With this on, Keystone exits with code `75` so systemd `Restart=on-failure` or the Docker restart policy brings it back with a fresh GPU context. Set `false` if running without a process supervisor. |
+| `restart_on_gpu_loss` | `true` | — | If the GPU context is lost (for example an Intel xe engine reset), every GPU model keeps failing until Keystone restarts. The same applies when a built-in OpenVINO caption stays stuck in the GPU driver after its time limit. With this on, Keystone exits with code `75` so systemd `Restart=on-failure` or the Docker restart policy brings it back with a fresh GPU context. Set `false` if running without a process supervisor. |
 | `gpu_loss_max_restarts` | `3` | — | After this many GPU-loss restarts within `gpu_loss_window_minutes`, start on the CPU instead (no restart loop). At least `1`. |
 | `gpu_loss_window_minutes` | `30` | — | Window for `gpu_loss_max_restarts`. At least `1`. |
 
 See [GPU resets](/docs/hardware/intel/#gpu-resets).
+
+## animal_reid [#animal_reid]
+
+Set `animal_reid.shadow: true` to enable local matching and the **Animals** dashboard. Recognition and sharing are both off by default. You can register cats and dogs. Field testing has covered cats only. Poor lighting, partial views and similar coats can cause missed or incorrect matches.
+
+<Callout type="warn" title="Dashboard access">
+Anyone with dashboard access can see animal crops, edit the gallery and change publication settings. The dashboard has no separate editor login. Restrict `web.allowed_clients` to trusted clients or keep the dashboard on loopback. An empty list allows all reachable clients.
+</Callout>
+
+Create `<state_dir>/animal-reid/` for the service user with mode 0700. Download [Pet Recognition Base](https://huggingface.co/open-noodle/pet-recognition-base/blob/fa30eb7785ceb764d5c2840c4585fb89821be385/recognition/model.onnx) into that directory as `model.onnx`. Keystone verifies SHA-256 `8691f5f6d0cebbd1602d21def63a34f7a58f78e08b3d4914cb81adcc2efd83f8`. The [model card](https://huggingface.co/open-noodle/pet-recognition-base/blob/fa30eb7785ceb764d5c2840c4585fb89821be385/README.md) lists Apache-2.0. The weights are distributed separately. Keystone uses the configured ONNX acceleration provider. Restart Keystone after setup.
+
+Start with clear crops of the whole animal from several angles. Review local events and calibrate the thresholds for your cameras. Use separate events to check the resulting matches.
+
+- **Known Animals** lets you register a cat or dog, edit its name, upload a cropped photo (JPEG or PNG under 1 MiB and at most four megapixels), inspect or remove individual references and delete the animal. The ID and saved overrides survive a rename.
+- **Animal Detection Review** groups detections by event. Review trackers separately or choose **Review whole event** and confirm the change. This includes filtered trackers. The confirmation shows how many existing reviews would change. You can still correct one tracker afterwards. **Add reference** is always a separate action.
+- Each statistics card counts reviewed detections and distinct events. Events can span multiple outcomes. Unsure and unusable contribute only to the reviewed total. Review data stays local.
+- **Services → Animal recognition** shows the gallery size, inference status and whether Protect publication is currently allowed. **Ready** can include a model waiting for its first request. **Auto ID** counts automatic assignments across stored detections. **Confirmed** counts matches verified in review. Select **Manage animals** to open the gallery and review queue.
+- The dashboard Live switch and refresh button also update Animals. Camera names come from existing camera and activity metadata. Hover over the name for its ID. Where no name is available the ID is shown.
+
+### Animal Recognition Integration
+
+**Animals → Animal Recognition Integration** saves all three switches together in the animal database. Saved values take precedence over the YAML defaults. Turning off recognition pauses new matches while keeping review available. Keep `animal_reid.enabled: true` or the original `animal_reid.shadow: true` in YAML to retain dashboard access.
+
+Sharing starts off. To share accepted names, enable recognition, clear **Shadow mode**, select **Publish recognized animals to Protect AI Summary** and save. Shadow mode always blocks sharing. Check the saved status badges. Each camera also needs Protect RAM and AI Summary enabled and must meet the existing caption restrictions.
+
+Keystone appends names to the outgoing description in Dutch for Dutch captions and in English otherwise. A cold model or late result can leave a summary without names. Review changes apply to future matching requests only. Protect summaries already sent cannot be corrected here. Visibility without a vision model depends on Protect and has not been verified. Protect 7.4.118 does not provide exact Find Anything searches for these pet identities.
+
+### Recognition settings
+
+A profile needs three confirmed references to participate. With none eligible, recognition is unavailable. With one eligible animal, calibrate **Single-animal similarity** separately. There is no runner-up or margin and no default single-animal threshold. With two or more eligible animals, the highest mean of the three best cosine similarities wins. Only that candidate's settings apply. A tie or a score below either required limit returns unknown, without trying another animal.
+
+In **Animal Recognition Settings**, use the slider or numeric input. Higher thresholds are stricter. Similarity is the minimum match with the best animal. Margin is the required difference from the runner-up. The display multiplies scores by 100 with one decimal place. Neither score expresses a probability.
+
+| YAML fallback | Internal range | Dashboard range |
+| --- | --- | --- |
+| `min_similarity` | −1 to 1 | −100.0 to 100.0 |
+| `min_margin` | 0 to 2 | 0.0 to 200.0 |
+| `single_min_similarity` | −1 to 1 | −100.0 to 100.0 |
+
+Use **Recognition settings** inside a profile to override each value independently. Clear **Custom** to inherit again. **Save settings** persists the open form in the existing animal database and takes effect on subsequent decisions without reloading the model. YAML supplies initial settings until global values are saved. **Cancel** discards a draft. Unedited values retain full precision.
+
+**Preview** compares logged results, current settings and the open draft using previously stored scores. It runs no inference. Records without an identifiable winner or with a different recorded gallery version cannot be simulated. Older accepted scores lack a verifiable gallery version. Treat these results as retrospective only. A few foreign events cannot establish a reliable false acceptance rate.
+
+One crop per event, camera and tracker is used with deduplication across the last 1,024 submissions. Busy queues can skip detections.
+
+### Local storage
+
+Back up `animals.sqlite3` with the service stopped or via SQLite backup. It contains the editable gallery, reviews and lossless crops. An existing `gallery.json` is imported once at database creation. It needs `model_sha256` and an `identities` map from IDs to lists of 512-element vectors from that model. Keep the original file for rollback. Older `results.jsonl` predictions import without reconstructed pictures. The diagnostic log rotates at 8 MiB with one backup.
+
+Set positive integers `animal_reid.review_days` (default 30) and `animal_reid.review_limit` (default 500) for temporary crops and embeddings. The earlier limit wins. Cleanup runs hourly while the dashboard is enabled and on new detections. Crops are limited to 4 MiB each. Reviewed metadata stays for statistics. Up to 100 confirmed foreign crops and vectors are retained separately for evaluation until reclassified. Confirmed references persist until explicitly removed. SQLite reuses freed space.
 
 ## faces [#faces]
 
@@ -99,12 +149,12 @@ Native Protect Speech-to-Text: event transcripts (Protect featureFlags `supportT
 | Key | Default | Env var | Description |
 | --- | --- | --- | --- |
 | `enabled` | `false` | `KEYSTONE_STT_ENABLED` | Turn transcripts on. Off by default to avoid surprise model downloads and RAM use. |
-| `backend` | `onnx` | `KEYSTONE_STT_BACKEND` | `onnx` (local Whisper) or `openai` (`POST /v1/audio/transcriptions` on speaches, a whisper.cpp server, OpenAI and similar) |
+| `backend` | `onnx` | `KEYSTONE_STT_BACKEND` | `onnx` (local Whisper), `openvino` (native OpenVINO GenAI on an Intel GPU), or `openai` (`POST /v1/audio/transcriptions`) |
 | `model` | `whisper-base` | `KEYSTONE_STT_MODEL` | `onnx`: `whisper-tiny`, `whisper-base` or `whisper-small` (`whisper-base.en` and `whisper-small.en` are also accepted). `openai`: the server's model ID. |
 | `quantization` | `int8` | `KEYSTONE_STT_QUANTIZATION` | `onnx` only: `int8` (base ~77 MB, ~0.3 GiB RAM) or `fp32` (about 278 MiB for base); `fp16` and `q4` are also accepted |
 | `cuda_encoder` | `false` | `KEYSTONE_STT_CUDA_ENCODER` | Run the Whisper encoder on CUDA. Requires `quantization: fp32` and `acceleration.provider: cuda`; the decoder runs on CPU. See [Whisper on NVIDIA](/docs/hardware/nvidia/#whisper). |
-| `model_dir` | `<state_dir>/models/<model>` | `KEYSTONE_STT_MODEL_DIR` | `onnx` model folder |
-| `auto_download` | `true` | `KEYSTONE_STT_AUTO_DOWNLOAD` | Download pinned weights on first use |
+| `model_dir` | `<state_dir>/models/<model>` for ONNX | `KEYSTONE_STT_MODEL_DIR` | ONNX model folder or, for `openvino`, the required local Whisper export directory |
+| `auto_download` | `true` | `KEYSTONE_STT_AUTO_DOWNLOAD` | Download pinned ONNX weights or the Silero detector used by `openvino` |
 | `language` | empty | `KEYSTONE_STT_LANGUAGE` | Empty (or `auto`) auto-detects per 30 s window; or an ISO code such as `en` |
 | `threads` | `2` | `KEYSTONE_STT_THREADS` | At least `1` |
 | `base_url` | empty | `KEYSTONE_STT_BASE_URL` | `openai` backend, for example `http://192.0.2.30:8000/v1`. Required when `backend: openai` is enabled. |
@@ -114,6 +164,8 @@ Native Protect Speech-to-Text: event transcripts (Protect featureFlags `supportT
 | `max_audio_seconds` | `120` | `KEYSTONE_STT_MAX_AUDIO_SECONDS` | Most audio sent per job. Greater than `0`. |
 
 `stt.model`, `stt.api_key` and `stt.base_url` are independent of the `vision.*` caption settings.
+
+For `backend: openvino`, install the OpenVINO GenAI runtime and set `model_dir` to a local GenAI Whisper export such as [Whisper Large V3 Turbo INT8](https://huggingface.co/OpenVINO/whisper-large-v3-turbo-int8-ov). The backend runs one transcription at a time on `GPU`. It shares the Silero model cache at `aiport.audio_vad_model_dir` and runs speech detection on CPU. `language: nl` selects Dutch.
 
 ## lpr [#lpr]
 

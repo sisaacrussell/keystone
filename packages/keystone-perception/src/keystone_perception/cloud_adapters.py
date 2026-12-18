@@ -116,6 +116,8 @@ def normalize_detr_boxes(
 class WorkersAiDetrDetector:
     """:class:`~keystone_perception.adapters.ObjectDetector` over Workers AI DETR (ResNet-50)."""
 
+    relink_tracks = True
+
     def __init__(
         self,
         *,

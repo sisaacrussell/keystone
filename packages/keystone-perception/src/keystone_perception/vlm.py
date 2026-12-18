@@ -144,7 +144,18 @@ PERCEPTION_MODES = ("live_fast", "full", "vehicle_delta")
 
 CARRIER_RULE = (
     "Name a carrier (USPS, UPS, FedEx, Amazon, DHL) only from a legible logo or lettering, never from "
-    "color or vehicle shape alone. A passing branded vehicle does not establish a delivery."
+    "color or vehicle shape alone. A gold shield or the words Worldwide Services mean UPS (brown trucks), "
+    "not a business name; USPS trucks are white with a blue eagle. "
+    "A passing branded vehicle does not establish a delivery."
+)
+# Perception requests name the camera. Models otherwise place the subject "at the gate".
+_VIEW_RULE = (
+    "The Camera context names the camera that took the frames, not where the subject is: place the "
+    "subject only by visible scenery (road, driveway, lawn, porch). Place a vehicle where its wheels "
+    "meet the ground; one beyond the far edge of a driveway or lawn is on the road. When the ground "
+    "under it is unclear, a vehicle that crosses the view without growing larger or coming closer is "
+    "passing on the road, not entering or crossing the driveway. Fog, rain, glare and night vision wash out color: name a color only when "
+    "it is clearly visible."
 )
 IDENTIFIER_GUARD = "Do not transcribe license plates, phone numbers or other private identifiers."
 
@@ -166,13 +177,23 @@ _SPECIES_RULE = (
     "animal_evidence to clear. Otherwise call it an animal."
 )
 
+_VEHICLE_POSTURE_RULE = (
+    "From a single still never describe a vehicle as parked, stopped, stationary, positioned, stationed, "
+    "sitting, resting, idling or at rest, or say it sits or idles. Describe its appearance and location. "
+    "Never claim a vehicle arrived, stopped or parked unless frames show it entering and coming to a stop. "
+)
+
 _SCENE_RULES = (
+    f"{_VEHICLE_POSTURE_RULE}"
+    "A vehicle visible in only one frame while the other frames are empty is passing through. "
+    "Report that frame as evidence of movement. Only describe a vehicle as stationary if it stays "
+    "in the same place across multiple frames. "
     "Find the moving subject by comparing frames against the background. A parked vehicle, bicycle, bin or "
     "other static object that does not move across frames, with no person or animal interacting with it, is "
     "not activity, nor is one exposed by lighting, headlights or shadows. Set evidence_frame to the 1-based "
     "number of the clearest frame showing the moving subject, or 0 if nothing moves; when nothing moves, "
     "also set scene_empty true and subjects [].\n"
-    f"{_EMPTY_SCENE_RULE}\n{_SPECIES_RULE}\n{CARRIER_RULE}\n{_HEADLINE_RULE}"
+    f"{_EMPTY_SCENE_RULE}\n{_SPECIES_RULE}\n{CARRIER_RULE}\n{_VIEW_RULE}\n{_HEADLINE_RULE}"
 )
 
 _ANIMAL_EVIDENCE_FIELDS: dict[str, Any] = {
@@ -246,7 +267,8 @@ _SUMMARY_SYSTEM_PROMPT = (
     "Analyze a security camera frame. Return ONLY compact single-line JSON (no markdown or extra whitespace/newlines).\n"
     "Write one concrete sentence (<= 22 words) describing clearly visible details: "
     "vehicle color/make/type, person clothing/accessories/action, or animal species/color. "
-    "Do not guess parked vs moving from a single still unless unmistakable. "
+    "Do not guess parked vs moving from a single still. "
+    f"{_VEHICLE_POSTURE_RULE}"
     f"{_OCCUPANCY_RULE} "
     "Use camera layout hints for direction and related-camera sightings to carry over specific details "
     "(vehicle make/model, carrier, clothing, species) when visually consistent.\n"
@@ -263,10 +285,10 @@ _SUMMARY_JSON_SCHEMA: dict[str, Any] = {
 # live_fast: one still, so no motion, direction or parking claims.
 _LIVE_SYSTEM_PROMPT = (
     "Analyze one security camera still. Return ONLY compact single-line JSON (no markdown).\n"
-    "Write a headline (a complete, natural phrase of at most 8 words) naming the subject and its location, "
+    "Write a headline (a complete, natural phrase of at most 8 words) naming the subject and where it is, "
     "and one concrete sentence (<= 22 words) with clearly visible details: vehicle color and type, person "
     "clothing and action, or animal species. Omit guesses about motion, direction or parking. "
-    f"{_OCCUPANCY_RULE}\n{_EMPTY_SCENE_RULE}\n{_SPECIES_RULE}\n{CARRIER_RULE}\n"
+    f"{_VEHICLE_POSTURE_RULE}{_OCCUPANCY_RULE}\n{_EMPTY_SCENE_RULE}\n{_SPECIES_RULE}\n{CARRIER_RULE}\n{_VIEW_RULE}\n"
     "Use related-camera hints only when visually consistent.\n"
     f"{NAME_RULES}"
     'Schema: {"scene_empty":false,"headline":"...","description":"...",'
@@ -796,6 +818,25 @@ def _gemini_answer(data: dict[str, Any]) -> tuple[str, str | None]:
     return text, _cut_off_kind(text, candidate.get("finishReason") == "MAX_TOKENS", reasoned)
 
 
+@dataclass
+class _JsonRequest:
+    """Per-call settings and usage, never shared with concurrent caption jobs."""
+
+    temperature: float
+    schema_name: str
+    usage: dict[str, int] = field(default_factory=dict)
+
+    def record(self, data: dict[str, Any]) -> None:
+        result = data.get("result") or data
+        usage = result.get("usage") or data.get("usageMetadata") or data
+        self.usage = {
+            "input_tokens": int(usage.get("input_tokens") or usage.get("prompt_tokens")
+                                or usage.get("promptTokenCount") or usage.get("prompt_eval_count") or 0),
+            "output_tokens": int(usage.get("output_tokens") or usage.get("completion_tokens")
+                                 or usage.get("candidatesTokenCount") or usage.get("eval_count") or 0),
+        }
+
+
 def _workers_ai_answer(data: dict[str, Any]) -> tuple[str, str | None]:
     """Return a Workers AI answer (REST ``result`` envelope or a direct binding reply)."""
     result = data["result"] if isinstance(data.get("result"), dict) else data
@@ -1149,40 +1190,71 @@ class VisionClient:
                 'for the search metadata, including "tags".'
             )
 
-        provider = self.config.provider.lower()
-        b64_images = [] if self.local is not None else [base64.b64encode(img).decode("ascii") for img in prepared]
-        if provider == "ollama":
-            raw_text = await self._call_ollama(
-                system_prompt, user_prompt, b64_images, schema=schema, max_tokens=max_tokens
-            )
-        elif provider in {"openai", "openai-compatible"}:
-            raw_text = await self._call_openai(
-                system_prompt, user_prompt, b64_images, schema=schema, max_tokens=max_tokens
-            )
-        elif provider == "anthropic":
-            raw_text = await self._call_anthropic(
-                system_prompt, user_prompt, b64_images, max_tokens=max_tokens
-            )
-        elif self.local is not None:
-            # A host transport serves any other provider name, including gemini and workers-ai.
-            raw_text = await self.local.generate(
-                system_prompt, user_prompt, prepared, schema=schema, max_tokens=max_tokens
-            )
-        elif provider == "gemini":
-            raw_text = await self._call_gemini(
-                system_prompt, user_prompt, b64_images, schema=schema, max_tokens=max_tokens
-            )
-        elif provider == "workers-ai":
-            raw_text = await self._call_workers_ai(
-                system_prompt, user_prompt, b64_images, schema=schema, max_tokens=max_tokens
-            )
-        else:
-            raise ValueError(f"Unsupported vision provider: {self.config.provider!r}")
-
+        raw_text = await self._generate(system_prompt, user_prompt, prepared, schema, max_tokens)
         result = parse_vision_output(
             raw_text, description_is_english=not language
         )
         return _bound_frame_refs(result, n_frames)
+
+    @property
+    def json_ready(self) -> bool:
+        provider = self.config.provider.lower()
+        if not self.enabled or self.local is not None:
+            return False
+        if provider in {"openai", "anthropic", "gemini"} and not self._api_key:
+            return False
+        if provider == "workers-ai" and self.config.base_url.rstrip("/") == DEFAULT_OLLAMA_URL:
+            return False
+        return bool(self.config.base_url) and provider in _API_KEY_PROVIDERS | {"ollama"}
+
+    async def generate_json(
+        self, prompt: str, images: list[bytes], *, system_prompt: str,
+        schema: dict[str, Any] | None, schema_name: str, max_tokens: int, temperature: float,
+    ) -> dict[str, Any]:
+        request = _JsonRequest(temperature, schema_name)
+        instruction = "Return only valid JSON."
+        if schema is not None:
+            instruction += " Follow this JSON schema: " + json.dumps(schema, allow_nan=False)
+        raw = await self._generate(
+            f"{system_prompt}\n{instruction}".strip(), prompt, images,
+            schema, max_tokens, request,
+        )
+        try:
+            data = json.loads(raw.strip())
+        except json.JSONDecodeError:
+            data = json.loads(_strip_think_and_fences(raw))
+        # json.loads also accepts NaN, Infinity and out-of-range exponents.
+        json.dumps(data, allow_nan=False)
+        return {"data": data, "model": self.config.model, "provider": self.config.provider.lower(),
+                "usage": request.usage}
+
+    async def _generate(
+        self, system_prompt: str, user_prompt: str, prepared: list[bytes],
+        schema: dict[str, Any] | None, max_tokens: int, request: _JsonRequest | None = None,
+    ) -> str:
+        provider = self.config.provider.lower()
+        if self.local is not None and provider not in {"ollama", "openai", "openai-compatible", "anthropic"}:
+            return await self.local.generate(
+                system_prompt, user_prompt, prepared, schema=schema, max_tokens=max_tokens
+            )
+
+        providers = {
+            "ollama": self._call_ollama,
+            "openai": self._call_openai,
+            "openai-compatible": self._call_openai,
+            "anthropic": self._call_anthropic,
+            "gemini": self._call_gemini,
+            "workers-ai": self._call_workers_ai,
+        }
+        if provider not in providers:
+            raise ValueError(f"Unsupported vision provider: {self.config.provider!r}")
+        options: dict[str, Any] = {"max_tokens": max_tokens}
+        if provider != "anthropic":
+            options["schema"] = schema
+        if request:
+            options["request"] = request
+        images = [base64.b64encode(img).decode("ascii") for img in prepared]
+        return await providers[provider](system_prompt, user_prompt, images, **options)
 
     async def _call_ollama(
         self,
@@ -1190,8 +1262,9 @@ class VisionClient:
         user_prompt: str,
         b64_images: list[str],
         *,
-        schema: dict[str, Any] = _JSON_SCHEMA,
+        schema: dict[str, Any] | None = _JSON_SCHEMA,
         max_tokens: int | None = None,
+        request: _JsonRequest | None = None,
     ) -> str:
         base = self.config.base_url.rstrip("/")
         url = f"{base}/chat" if base.endswith("/api") else f"{base}/api/chat"
@@ -1201,20 +1274,20 @@ class VisionClient:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt, "images": b64_images},
             ],
-            "format": schema,
+            "format": schema if schema is not None else "json",
             "stream": False,
             "think": False,
             "keep_alive": self.config.keep_alive,
             "options": {
-                "temperature": 0,
+                "temperature": request.temperature if request else 0,
                 "num_ctx": self.config.num_ctx,
             },
         }
-        async def send(budget: int) -> tuple[str, str | None]:
+        async def send(budget: int) -> dict[str, Any]:
             payload["options"]["num_predict"] = budget
-            return _ollama_answer(await self._post_json("Ollama", url, payload))
+            return await self._post_json("Ollama", url, payload)
 
-        return await self._complete(send, max_tokens or self.config.max_tokens)
+        return await self._complete(send, _ollama_answer, max_tokens or self.config.max_tokens, request)
 
     async def _call_openai(
         self,
@@ -1222,8 +1295,9 @@ class VisionClient:
         user_prompt: str,
         b64_images: list[str],
         *,
-        schema: dict[str, Any] = _JSON_SCHEMA,
+        schema: dict[str, Any] | None = _JSON_SCHEMA,
         max_tokens: int | None = None,
+        request: _JsonRequest | None = None,
     ) -> str:
         url, fallback_url = _openai_chat_urls(self.config.base_url)
         text: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
@@ -1234,12 +1308,12 @@ class VisionClient:
         content = images + text if self.config.multimodal_content_order == "image-first" else text + images
 
         response_format: dict[str, Any] | None = None
-        if self.config.structured_output == "json_object":
+        if self.config.structured_output == "json_object" and not request:
             response_format = {"type": "json_object"}
-        elif self.config.structured_output == "json_schema":
+        elif schema is not None and (request or self.config.structured_output == "json_schema"):
             response_format = {
                 "type": "json_schema",
-                "json_schema": {"name": "keystone_caption", "schema": schema},
+                "json_schema": {"name": request.schema_name if request else "keystone_caption", "schema": schema},
             }
 
         headers: dict[str, str] = {}
@@ -1249,6 +1323,7 @@ class VisionClient:
             "temperature": 0,
             "response_format": response_format,
             **self.config.extra_body,
+            **({"temperature": request.temperature, "response_format": response_format} if request else {}),
             "model": self.config.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -1258,27 +1333,35 @@ class VisionClient:
         payload.pop("stream", None)
         if payload["response_format"] is None:
             payload.pop("response_format")
-        fix_key = (self.config.model, json.dumps(payload.get("response_format"), sort_keys=True))
+        fix_key = None if request else (self.config.model, json.dumps(payload.get("response_format"), sort_keys=True))
 
-        async def send(budget: int) -> tuple[str, str | None]:
+        async def send(budget: int) -> dict[str, Any]:
             payload["max_tokens"] = budget
             for fix in self._openai_fixes.get(fix_key, ()):
                 _OPENAI_FIXES[fix][1](payload)
-            return _openai_answer(
-                await self._post_openai(url, payload, headers, fix_key, fallback_url=fallback_url)
-            )
+            return await self._post_openai(url, payload, headers, fix_key, fallback_url=fallback_url)
 
-        return await self._complete(send, max_tokens or self.config.max_tokens)
+        return await self._complete(send, _openai_answer, max_tokens or self.config.max_tokens, request)
 
     async def _complete(
-        self, send: Callable[[int], Awaitable[tuple[str, str | None]]], max_tokens: int
+        self,
+        send: Callable[[int], Awaitable[dict[str, Any]]],
+        decode: Callable[[dict[str, Any]], tuple[str, str | None]],
+        max_tokens: int,
+        request: _JsonRequest | None = None,
     ) -> str:
         """Send with ``max_tokens`` and return the answer, retrying once with
         vision.reasoning_max_tokens when the model spent the budget on reasoning."""
+        if request:
+            # The caller's explicit budget takes precedence over caption retries.
+            data = await send(max_tokens)
+            request.record(data)
+            text, _ = decode(data)
+            return text
         reasoning_budget = self.config.reasoning_max_tokens
         if self.config.reasoning_first or self._reasoning_model == self.config.model:
             max_tokens = max(max_tokens, reasoning_budget)
-        text, cut_off = await send(max_tokens)
+        text, cut_off = decode(await send(max_tokens))
         if cut_off == "reasoning" and max_tokens < reasoning_budget:
             LOG.warning(
                 "Vision model %s spent max_tokens=%d on reasoning; retrying with %d",
@@ -1287,7 +1370,7 @@ class VisionClient:
                 reasoning_budget,
             )
             max_tokens = reasoning_budget
-            text, cut_off = await send(max_tokens)
+            text, cut_off = decode(await send(max_tokens))
             self._reasoning_model = self.config.model
         if cut_off == "reasoning":
             raise RuntimeError(
@@ -1335,7 +1418,7 @@ class VisionClient:
         url: str,
         payload: dict[str, Any],
         headers: dict[str, str],
-        fix_key: tuple[str, str],
+        fix_key: tuple[str, str] | None,
         *,
         fallback_url: str | None,
     ) -> dict[str, Any]:
@@ -1350,7 +1433,8 @@ class VisionClient:
                 if resp.status == 200:
                     data = await resp.json()
                     self._openai_last_url = url
-                    self._openai_fixes.setdefault(fix_key, set()).update(fixes)
+                    if fix_key is not None:
+                        self._openai_fixes.setdefault(fix_key, set()).update(fixes)
                     return data
                 body = await resp.text()
                 if resp.status == 404:
@@ -1386,14 +1470,17 @@ class VisionClient:
         user_prompt: str,
         b64_images: list[str],
         *,
-        schema: dict[str, Any],
+        schema: dict[str, Any] | None,
         max_tokens: int,
+        request: _JsonRequest | None = None,
     ) -> str:
         base = self._provider_base_url(GEMINI_BASE_URL)
         url = f"{base}/models/{quote(self.config.model, safe='')}:generateContent"
-        generation: dict[str, Any] = {"temperature": 0}
-        if self.config.structured_output != "none":
-            generation.update(responseMimeType="application/json", responseJsonSchema=schema)
+        generation: dict[str, Any] = {"temperature": request.temperature if request else 0}
+        if request or self.config.structured_output != "none":
+            generation["responseMimeType"] = "application/json"
+            if schema is not None:
+                generation["responseJsonSchema"] = schema
         payload: dict[str, Any] = {
             **self.config.extra_body,
             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -1408,15 +1495,13 @@ class VisionClient:
         }
         headers = {"x-goog-api-key": self._api_key}
 
-        async def send(budget: int) -> tuple[str, str | None]:
+        async def send(budget: int) -> dict[str, Any]:
             generation["maxOutputTokens"] = budget
-            return _gemini_answer(
-                await self._post_json(
-                    "Gemini", url, payload, headers, retry_statuses=TRANSIENT_HTTP_STATUSES
-                )
+            return await self._post_json(
+                "Gemini", url, payload, headers, retry_statuses=TRANSIENT_HTTP_STATUSES
             )
 
-        return await self._complete(send, max_tokens)
+        return await self._complete(send, _gemini_answer, max_tokens, request)
 
     async def _call_workers_ai(
         self,
@@ -1424,8 +1509,9 @@ class VisionClient:
         user_prompt: str,
         b64_images: list[str],
         *,
-        schema: dict[str, Any],
+        schema: dict[str, Any] | None,
         max_tokens: int,
+        request: _JsonRequest | None = None,
     ) -> str:
         """Cloudflare Workers AI chat over REST (or a proxy), as one user message like the binding."""
         url = f"{self._provider_base_url(None)}/{self.config.model}"
@@ -1433,6 +1519,7 @@ class VisionClient:
         payload: dict[str, Any] = {
             "temperature": 0,
             **self.config.extra_body,
+            **({"temperature": request.temperature} if request else {}),
             "messages": [{
                 "role": "user",
                 "content": [
@@ -1444,7 +1531,7 @@ class VisionClient:
                 ],
             }],
         }
-        if self.config.structured_output != "none":
+        if schema is not None and (request or self.config.structured_output != "none"):
             payload["response_format"] = (
                 {"type": "json_schema", "json_schema": sanitize_json_schema(schema)}
                 if gemma else {"type": "json_object"}
@@ -1453,15 +1540,13 @@ class VisionClient:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else None
 
-        async def send(budget: int) -> tuple[str, str | None]:
+        async def send(budget: int) -> dict[str, Any]:
             payload["max_tokens"] = budget
-            return _workers_ai_answer(
-                await self._post_json(
-                    "Workers AI", url, payload, headers, retry_statuses=TRANSIENT_HTTP_STATUSES
-                )
+            return await self._post_json(
+                "Workers AI", url, payload, headers, retry_statuses=TRANSIENT_HTTP_STATUSES
             )
 
-        return await self._complete(send, max_tokens)
+        return await self._complete(send, _workers_ai_answer, max_tokens, request)
 
     async def _call_anthropic(
         self,
@@ -1470,6 +1555,7 @@ class VisionClient:
         b64_images: list[str],
         *,
         max_tokens: int | None = None,
+        request: _JsonRequest | None = None,
     ) -> str:
         base = self.config.base_url.rstrip("/")
         url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
@@ -1492,8 +1578,11 @@ class VisionClient:
             "messages": [{"role": "user", "content": content}],
         }
 
-        async def send(budget: int) -> tuple[str, str | None]:
-            payload["max_tokens"] = budget
-            return _anthropic_answer(await self._post_json("Anthropic", url, payload, headers))
+        if request:
+            payload["temperature"] = request.temperature
 
-        return await self._complete(send, max_tokens or self.config.max_tokens)
+        async def send(budget: int) -> dict[str, Any]:
+            payload["max_tokens"] = budget
+            return await self._post_json("Anthropic", url, payload, headers)
+
+        return await self._complete(send, _anthropic_answer, max_tokens or self.config.max_tokens, request)

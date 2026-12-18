@@ -9,6 +9,8 @@ import os
 from typing import Any
 
 from aiohttp import web
+from keystone_perception.onnx_adapters import YoloxOnnxDetector
+from keystone_perception.pipeline import PerceptionService, UnsupportedAdapterError
 
 from .acceleration import acceleration_diagnostics
 from .aiport import AiPortService, parse_protect_camera_names, poll_protect_camera_names
@@ -103,7 +105,9 @@ class KeystoneRuntime:
             else None
         )
         self.stt: Transcriber | None = (
-            (stt or create_transcriber(self.config.stt, acceleration=accel))
+            (stt or create_transcriber(
+                self.config.stt, acceleration=accel, vad_model_dir=self.config.aiport.audio_vad_model_dir,
+            ))
             if ai_key and self.config.stt.enabled
             else None
         )
@@ -164,6 +168,7 @@ class KeystoneRuntime:
         emb_enabled = ai_key and self.config.embeddings.enabled and self.embedder is not None
         protect_ai = self.control.protect_ai_settings if self.control else {}
         inference = inference_health()
+        animals = self.worker.animal_reid if self.worker else None
         return {
             "app": APP_NAME,
             "version": APP_VERSION,
@@ -200,6 +205,8 @@ class KeystoneRuntime:
             },
             "searchDb": self.search_db.status(),
             "aiport": self.aiport.status() if self.aiport else {"enabled": False},
+            "animalReview": animals is not None,
+            "animalReid": animals.status() if animals else {"enabled": False},
             "worker": self.worker.status() if self.worker else {},
             "vision": {
                 "provider": self.config.vision.provider if ai_key else "disabled",
@@ -522,6 +529,13 @@ class KeystoneRuntime:
                 on_reset_notify=_on_reset_notify,
             )
 
+            if self.worker.animal_reid is not None:
+                self.worker.animal_reid.protect_allowed = self.control.allows_animal_summary
+                try:
+                    await asyncio.to_thread(self.worker.animal_reid.store.initialize)
+                except Exception:
+                    LOG.warning("Animal integration settings unavailable, keeping publication off")
+
             # 1. Start HTTPS management API (/api/info, /api/adopt)
             mgmt_app = self.control.create_mgmt_app()
             self._mgmt_runner = web.AppRunner(mgmt_app, access_log=None)
@@ -562,12 +576,26 @@ class KeystoneRuntime:
             await asyncio.to_thread(
                 acceleration_diagnostics, self.config.acceleration, self.config.ffmpeg_path,
             )
+            # The dashboard starts before AI Port. Resolve its detector on first use.
+            def live_detector():
+                detector = getattr(self.aiport, "detector", None)
+                if detector is None:
+                    raise UnsupportedAdapterError("YOLOX unavailable")
+                return YoloxOnnxDetector(detector)
+
             ui_app = create_status_app(
                 self.get_status,
                 lambda: list(self.worker.recent_events) if self.worker else [],
                 self._live_activity,
                 history=self.history,
                 allowed_clients=self.config.web.allowed_clients,
+                external_origin=self.config.web.external_origin,
+                vision_slot=self.worker.dashboard_vision_slot if self.worker else None,
+                perception=PerceptionService(
+                    self.vision, detectors={"yolox": live_detector}, max_concurrent_analyses=2,
+                ),
+                ffmpeg=self.config.ffmpeg_path,
+                animal_shadow=self.worker.animal_reid if self.worker else None,
                 frame_cache=self.frame_cache,
                 event_clips=self.event_clips,
             )

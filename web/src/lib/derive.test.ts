@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 
+import { animalSummary } from "@/lib/animals"
 import demo from "@/test/fixtures/demo.json"
 import {
   cameraTotals,
@@ -749,7 +750,7 @@ describe("services", () => {
 
   it("renders an empty status without throwing", () => {
     const services = deriveServices({}, [], [])
-    expect(services).toHaveLength(8)
+    expect(services).toHaveLength(9)
     expect(services.find((s) => s.id === "aiport")).toMatchObject({ state: "Off" })
     expect(overallHealth(services).tone).not.toBe("ok")
   })
@@ -960,5 +961,46 @@ describe("GPU watchdog", () => {
     const view = accel({ restartOnLoss: false, lossDetectedAt: 1, lossModel: "face:scrfd_2.5g" })
     expect(view.warning).toContain("first seen in face:scrfd_2.5g")
     expect(view.warning).toContain("acceleration.restart_on_gpu_loss")
+  })
+})
+
+describe("Animal recognition service", () => {
+  const active = { ...status, enhance: { enabled: false }, animalReview: true, animalReid: { enabled: true } }
+
+  it("counts an enabled lazy session without inventing timing or provider data", () => {
+    const cards = deriveServices(active, [], [])
+    expect(cards).toHaveLength(9)
+    expect(cards.filter((card) => card.tone !== "off")).toHaveLength(8)
+    expect(service("animals", active)).toMatchObject({
+      state: "Ready", manageAnimals: true, rows: [], chips: [{ label: "Pet Recognition Base" }],
+    })
+    expect(service("animals", {})).toMatchObject({ state: "Off", manageAnimals: false })
+    expect(service("animals", { ...active, animalReid: { enabled: false } })).toMatchObject({
+      state: "Off", manageAnimals: true,
+    })
+  })
+
+  it("shows activity and both load and session errors", () => {
+    expect(service("animals", { animalReid: { enabled: true, running: true } }).state).toBe("Running")
+    expect(service("animals", { animalReid: { enabled: true, loadError: "load" } }).state).toBe("Error")
+    expect(service("animals", { ...active, inference: { "pet-reid": { consecutiveFailures: 1 } } }).state).toBe("Error")
+  })
+
+  it("separates automatic and confirmed matches and counts actual photos", () => {
+    const counts = animalSummary([{ refs: [{ id: "x", photo: true }, { id: "y", photo: false }] }], [
+      { identity: "one", review: "one", inferenceMs: 120 },
+      { identity: "one", review: null },
+      { identity: "one", review: "foreign", inferenceMs: 100 },
+      { identity: "unknown", review: "foreign" },
+    ])
+    const input = { ...active, inference: { "pet-reid": { provider: "OpenVINO(GPU)", lastSuccessAt: 1234567890000 } } }
+    const card = (shadow: boolean) => deriveServices(input, [], [], {
+      ...counts, integration: { enabled: true, shadow, publish: true }, protectReady: true,
+    }).find((s) => s.id === "animals")!
+    expect(card(true).stats?.map((s) => s.value)).toEqual(["3 / 4", "1", "1"])
+    expect(counts.photos).toBe(1)
+    expect(card(true).chips[1].label).toBe("OpenVINO · GPU")
+    expect(card(true).rows.map((r) => r.value)).toEqual(["110 ms", expect.any(String), "On", "Off"])
+    expect(card(false).rows.at(-1)?.value).toBe("On")
   })
 })

@@ -440,6 +440,14 @@ def _report_acceleration(cfg: Config) -> None:
         print(f"WARN  {hint}")
 
 
+def _parse_semver_tuple(raw: str) -> tuple[int, int, int] | None:
+    match = re.match(r"[vV]?([0-9]+)\.([0-9]+)(?:\.([0-9]+))?", raw.strip())
+    if match is None:
+        return None
+    major, minor, patch = match.groups()
+    return int(major), int(minor), int(patch or "0")
+
+
 def command(path: str | None) -> int:
     resolved_config = default_config_path(path)
     try:
@@ -498,6 +506,14 @@ def command(path: str | None) -> int:
             print(
                 f"WARN  AI Port mgmt_port is {cfg.aiport.mgmt_port} "
                 "(UniFi Protect hardcodes TCP 443 for adoption unless redirected)"
+            )
+        firmware_raw = cfg.aiport.firmware_version
+        firmware = _parse_semver_tuple(firmware_raw) if isinstance(firmware_raw, str) else None
+        if firmware is None or firmware < (4, 9, 2):
+            print(
+                f"WARN  aiport.firmware_version is {firmware_raw!r}. "
+                "UniFi Protect requires a quoted string 4.9.2 or newer to adopt over HTTPS on TCP 443. "
+                "Older or unrecognized versions fall back to HTTP on TCP 80."
             )
     if cfg.device.discovery_enabled:
         _listener("Discovery UDP", "0.0.0.0", cfg.device.discovery_port, socket.SOCK_DGRAM)

@@ -1,6 +1,6 @@
 name: Keystone
 slug: keystone
-version: "0.1.14"
+version: "0.1.15"
 description: Local AI Key, AI Port, and Find Anything search for UniFi Protect
 url: https://github.com/seeARMS/keystone/tree/main/home-assistant/keystone
 arch:

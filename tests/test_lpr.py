@@ -586,6 +586,21 @@ def test_detect_plates_filters_low_ocr_confidence_and_det_score():
     assert tiny.detect_plates_in_frame_sync(_frame(), None) == []
 
 
+@pytest.mark.parametrize(
+    ("box_px", "kept"),
+    [
+        ((60, 4, 110, 18), False),  # date crop in a top-left overlay (#419)
+        ((900, 704, 950, 716), False),  # bottom overlay
+        ((60, 40, 110, 54), True),  # just below the overlay strip
+    ],
+)
+def test_detect_plates_skips_the_camera_overlay_strip(monkeypatch, box_px, kept):
+    rec = _ready_recognizer()
+    monkeypatch.setattr(rec, "_detect_plates_raw", lambda crop: [(box_px, 0.9)])
+    dets = rec.detect_plates_in_frame_sync(_frame(), None)
+    assert bool(dets) is kept
+
+
 async def test_analyze_frames_votes_per_vehicle_and_locks():
     rec = _ready_recognizer()
     frames = [
@@ -1634,7 +1649,9 @@ class _FakeDetector:
     async def prepare(self) -> None:
         return None
 
-    async def detect(self, image_bytes: bytes) -> list[Detection]:
+    async def detect(
+        self, image_bytes: bytes, *, confidence_threshold: float | None = None
+    ) -> list[Detection]:
         return []
 
 
@@ -1681,6 +1698,19 @@ def test_aiport_change_smart_detect_settings_keeps_license_plate(tmp_path: Path)
     plain = _aiport(tmp_path / "plain", lpr=None)
     cam2 = PairedCameraState(device_id="CAM2", stream_url="rtsp://127.0.0.1/s2", enabled_types={"licensePlate"})
     assert plain._tracker_types(cam2) == {"licensePlate"}
+
+
+def test_aiport_change_smart_detect_settings_logs_payload_at_debug(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    svc = _aiport(tmp_path)
+    payload = {"deviceID": "CAM1", "enableSmartDetect": [], "zones": {"1": {"objectTypes": ["person"]}}}
+    with caplog.at_level(logging.INFO, logger="keystone.aiport"):
+        svc._handle_smart_detect_settings(payload)
+    assert "ChangeSmartDetectSettings payload" not in caplog.text
+    with caplog.at_level(logging.DEBUG, logger="keystone.aiport"):
+        svc._handle_smart_detect_settings(payload)
+    assert f"ChangeSmartDetectSettings payload: {json.dumps(payload)}" in caplog.text
 
 
 def _vehicle_det(x: float = 0.2) -> Detection:

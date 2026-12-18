@@ -3,24 +3,25 @@
 #   docker build -f docker/Dockerfile.perception -t keystone-perception .
 #   docker build -f docker/Dockerfile.perception --build-arg WITH_ONNX=1 -t keystone-perception:onnx .
 #
-# WITH_ONNX=0 (default) installs only packages/keystone-perception: no ONNX Runtime and no model
+# WITH_ONNX=0 (default) installs packages/keystone-perception: no ONNX Runtime and no model
 # weights. Detection then uses motion_diff or workers_ai_detr.
-# WITH_ONNX=1 installs Keystone's distribution instead. It bundles the same package with ONNX
-# Runtime (the package's [onnx] extra) and Keystone's SHA-256-pinned YOLOX and CLIP loaders, which
-# enable the yolox detector and clip embedder when PERCEPTION_MODEL_DIR names a writable volume.
+# WITH_ONNX=1 installs the same package with the [onnx] extra. That registers the SHA-256-pinned
+# YOLOX and int8 CLIP loaders, which enable yolox and clip when PERCEPTION_MODEL_DIR is a
+# writable volume. The Keystone application itself is not installed.
 ARG PYTHON_IMAGE=python:3.12-slim-trixie
 
 FROM ${PYTHON_IMAGE} AS build
 ARG WITH_ONNX=0
 WORKDIR /src
 COPY packages/keystone-perception/ ./packages/keystone-perception/
-COPY pyproject.toml LICENSE NOTICE README.md ./
-COPY src/ ./src/
 RUN python -m venv /opt/venv \
-    && if [ "$WITH_ONNX" = "1" ]; then target=.; else target=./packages/keystone-perception; fi \
-    && /opt/venv/bin/pip install --no-cache-dir "$target"
+    && if [ "$WITH_ONNX" = "1" ]; then extras="[onnx]"; else extras=""; fi \
+    && /opt/venv/bin/pip install --no-cache-dir "./packages/keystone-perception${extras}"
 
 FROM ${PYTHON_IMAGE}
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 RUN groupadd --system --gid 10001 perception \
     && useradd --system --uid 10001 --gid perception --home-dir /nonexistent --no-create-home \
         --shell /usr/sbin/nologin perception

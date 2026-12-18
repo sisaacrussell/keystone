@@ -613,7 +613,7 @@ async def test_analyzer_loop_uses_configured_width(
         async def prepare(self) -> None:
             return None
 
-        async def detect(self, image_bytes: bytes):
+        async def detect(self, image_bytes: bytes, *, confidence_threshold: float | None = None):
             return []
 
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_NoopDetector())  # type: ignore[arg-type]

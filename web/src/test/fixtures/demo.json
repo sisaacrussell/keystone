@@ -2,7 +2,7 @@
  "generatedAt": 1781533320000,
  "status": {
   "app": "Keystone",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "mac": "02AA11BB22CC",
   "advertiseIp": "192.0.2.10",
   "controllerHost": "192.0.2.1",

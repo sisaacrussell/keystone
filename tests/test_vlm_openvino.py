@@ -8,6 +8,8 @@ import hashlib
 import json
 import re
 import sys
+import threading
+import time
 import types
 from io import BytesIO
 from pathlib import Path
@@ -550,6 +552,80 @@ async def test_cancelled_caption_stops_generation_and_frees_the_model(tmp_path: 
         assert pipes[0].cancelled
         assert asyncio.get_running_loop().time() - started < 1.0  # did not wait for 400 tokens
     finally:
+        cap.close()
+
+
+class StuckPipeline(FakePipeline):
+    """Warms up, then blocks in generate() without a token, like a GPU fence that never signals."""
+
+    release = None  # threading.Event, set by the test
+    started = None  # threading.Event, set once a caption is blocked
+
+    def generate(self, user, images, generation_config, streamer):
+        if self.calls:
+            self.calls.append({})
+            if self.started is not None:
+                self.started.set()
+            self.release.wait(10)
+            return _Result(self.text)
+        return super().generate(user, images, generation_config, streamer)
+
+
+async def test_stuck_caption_is_reported_restarts_and_later_captions_fail_fast(
+    tmp_path: Path, fake_openvino, watchdog, monkeypatch: pytest.MonkeyPatch
+):
+    wd, exits = watchdog
+    monkeypatch.setattr(vlm_openvino, "_HANG_GRACE_S", 0.2)
+    StuckPipeline.release = threading.Event()
+    client = VisionClient(VisionConfig(provider="openvino", model=_local_model(tmp_path)))
+    client.local.pipeline_factory = StuckPipeline
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(client.describe([_jpeg()]), timeout=0.3)
+        assert client.ready and exits == []  # a slow caption is not a hang yet
+        await asyncio.sleep(0.4)
+        assert not client.ready and client.local.state == "failed"
+        assert "did not return" in client.last_error and "stuck" in client.last_error
+        assert exits == [75] and wd.status()["lossModel"] == client.local.label
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match="not ready"):  # not another full budget behind the thread
+            await asyncio.wait_for(client.describe([_jpeg()]), timeout=5)
+        assert time.monotonic() - started < 1.0
+        # The driver lets go after all: the next caption reloads instead of staying failed.
+        StuckPipeline.release.set()
+        await asyncio.sleep(0.2)
+        client.local.pipeline_factory = FakePipeline
+        result = await asyncio.wait_for(client.describe([_jpeg()]), timeout=5)
+        assert result.description and client.ready and client.last_error is None
+    finally:
+        StuckPipeline.release.set()
+        await client.close()
+
+
+async def test_stuck_caption_with_restarts_off_is_reported_without_exiting(
+    tmp_path: Path, fake_openvino, watchdog, advance_clock
+):
+    wd, exits = watchdog
+    wd.configure(tmp_path / "off", enabled=False)
+    StuckPipeline.release, StuckPipeline.started = threading.Event(), threading.Event()
+    cap = _captioner(tmp_path, StuckPipeline)
+    try:
+        await cap.prepare()
+        task = asyncio.create_task(cap.generate("sys", "user", [_jpeg()]))
+        await asyncio.to_thread(StuckPipeline.started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        queued = asyncio.create_task(cap.generate("sys", "user", [_jpeg()]))  # waits behind the stuck run
+        await asyncio.sleep(0)
+        await advance_clock(vlm_openvino._HANG_GRACE_S + 1)
+        assert cap.state == "failed" and "stuck" in cap.last_error
+        with pytest.raises(RuntimeError, match="not ready"):  # fails now, not at its own budget
+            await queued
+        assert exits == [] and wd.status()["lossDetectedAt"] is not None  # reported, not restarted
+    finally:
+        StuckPipeline.release.set()
+        StuckPipeline.started = None
         cap.close()
 
 

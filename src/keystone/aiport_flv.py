@@ -574,6 +574,9 @@ DEFAULT_VIDEO_HEADER_TIMEOUT = 15.0
 _VIDEO_STALL_TIMEOUT_SECONDS = 20.0  # Matches the stdout read timeout, which audio alone keeps from firing
 DEFAULT_AUDIO_RETRY_COOLDOWN = 60.0  # Retry audio on reconnect after a transient startup timeout
 DEFAULT_AUDIO_RETRY_MAX_COOLDOWN = 300.0
+# Header failures after which a healthy video-only stream stops retrying audio on its own (#408).
+# Each retry restarts the stream, so a camera with no usable audio falls back to retrying on reconnect.
+_LIVE_AUDIO_RETRY_LIMIT = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -1120,6 +1123,16 @@ class FlvStreamRelay:
             proc.terminate()
             self._audio_upgrade_pending = True
 
+    def _live_audio_retry_due(self, now_mono: float) -> bool:
+        """A healthy video-only stream never reconnects, so it has to retry audio itself (#408)."""
+        return (
+            self.include_audio
+            and not self._use_audio
+            and 0 < self._audio_header_failures <= _LIVE_AUDIO_RETRY_LIMIT
+            and now_mono >= self._next_audio_retry_mono
+            and (self._audio_wanted is None or bool(self._sinks) or self._audio_wanted())
+        )
+
     @property
     def has_local_consumers(self) -> bool:
         return bool(
@@ -1223,6 +1236,23 @@ class FlvStreamRelay:
             yield
         finally:
             self._probe_waiters -= 1
+
+    @property
+    def stream_established(self) -> bool:
+        return self._stream_established
+
+    @property
+    def consecutive_failures(self) -> int:
+        return self._consecutive_failures
+
+    async def wait_until_established(self) -> bool:
+        """Wait passively until the current stream session delivers an AVC sequence header and keyframe."""
+        while not self._stopped and not self.avc_incompatible and not self.unavailable:
+            if self._stream_established:
+                return True
+            self._media_changed.clear()
+            await self._media_changed.wait()
+        return False
 
     async def wait_until_ready(
         self, *, timeout: float = 15.0, max_failures: int = 2
@@ -1672,6 +1702,7 @@ class FlvStreamRelay:
                     )
             finally:
                 self.running = False
+                self._stream_established = False
                 self._stream_has_audio = False
                 audio_upgraded = self._audio_upgrade_pending
                 self._audio_upgrade_pending = False
@@ -1759,7 +1790,8 @@ class FlvStreamRelay:
             build_flv_tag(_FLV_VIDEO, cached_avc_seq, bootstrap_ts),
         ]
         if cached_aac_seq is not None:
-            # Keep the AAC header on the sample clock and within half of Protect's 1 s A/V sync window.
+            # Keep the AAC header on the sample clock and within half of Protect's 1 s A/V sync window,
+            # but never after the audio that follows it: Protect drops connections whose audio goes backward (#426).
             default_audio_dts = max(0, bootstrap_ts) * _FLV_AUDIO_TICKS_PER_MS
             candidate_dts = next(
                 (_EXTENDED_TRAILER.unpack_from(wire, len(wire) - _EXTENDED_TRAILER.size)[2]
@@ -1769,7 +1801,7 @@ class FlvStreamRelay:
             bootstrap_audio_dts = (
                 candidate_dts
                 if candidate_dts is not None
-                and abs(candidate_dts - default_audio_dts) <= 500 * _FLV_AUDIO_TICKS_PER_MS
+                and candidate_dts - default_audio_dts <= 500 * _FLV_AUDIO_TICKS_PER_MS
                 else default_audio_dts
             )
             chunks.append(build_flv_tag(
@@ -2075,6 +2107,16 @@ class FlvStreamRelay:
                     and data[1] == 0x01
                     and protect_data is not None
                 )
+                # Swap in audio at a GOP boundary once Protect has the video-only stream.
+                if is_keyframe and self._stream_established and self._live_audio_retry_due(now_mono):
+                    LOG.info(
+                        "FLV relay retrying audio for %s (%s) on its video-only stream",
+                        self.device_id,
+                        self.stream_name or ",".join(self._sinks),
+                    )
+                    self._use_audio = True
+                    self._audio_upgrade_pending = True
+                    break
                 if is_keyframe and sequence_dims is not None:
                     # Protect initializes live view from the sequence header sent at connect and
                     # ignores later in-band SPS changes. Sources that ramp resolution at startup

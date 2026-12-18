@@ -5,6 +5,7 @@ import {
   Captions,
   ChevronRight,
   Network,
+  PawPrint,
   RectangleHorizontal,
   ScanFace,
   ScanSearch,
@@ -47,6 +48,10 @@ export const SERVICE_META: Record<ServiceId, { icon: LucideIcon; blurb: string }
   faces: {
     icon: ScanFace,
     blurb: "Detects faces in event frames and matches them against your local gallery.",
+  },
+  animals: {
+    icon: PawPrint,
+    blurb: "Auto ID counts assigned identities across stored detections. Confirmed counts matches verified in review.",
   },
   lpr: {
     icon: RectangleHorizontal,
@@ -229,7 +234,7 @@ function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boole
 
 function ServiceCard({ s, onOpen }: { s: ServiceView; onOpen: () => void }) {
   const Icon = SERVICE_META[s.id].icon
-  return (
+  const card = (
     <button
       type="button"
       onClick={onOpen}
@@ -260,6 +265,15 @@ function ServiceCard({ s, onOpen }: { s: ServiceView; onOpen: () => void }) {
         Details <ChevronRight className="size-3 transition-transform group-hover:translate-x-0.5" />
       </span>
     </button>
+  )
+  if (!s.manageAnimals) return card
+  return (
+    <div className="relative grid min-w-0">
+      {card}
+      <a href="#animals" className="absolute right-4 bottom-4 flex items-center gap-1 text-xs font-medium text-primary hover:underline">
+        Manage animals <ChevronRight className="size-3" />
+      </a>
+    </div>
   )
 }
 

@@ -13,19 +13,26 @@ import base64
 import hashlib
 import html
 import json
+import logging
 import re
 import sqlite3
 import time
 from collections.abc import Callable, Iterable
+from contextlib import AbstractAsyncContextManager
 from functools import lru_cache
 from html.parser import HTMLParser
 from importlib import resources
 from ipaddress import ip_address
 from typing import Any
 
+import aiohttp
 from aiohttp import web
 from aiohttp.typedefs import Handler
+from keystone_perception.media_ops import register_routes
+from keystone_perception.pipeline import PerceptionService
+from keystone_perception.server import MEDIA_TIMEOUT_S
 
+from .animal_reid import AnimalShadow
 from .auth import normalize_ip
 from .brand import APP_NAME
 from .event_clips import EventClips
@@ -238,6 +245,69 @@ def _render_dashboard(
     return template.replace("</body>", f"{seed}</body>", 1)
 
 
+def _animal_routes(app: web.Application, shadow: AnimalShadow) -> None:
+    store = shadow.store
+    headers = {"Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-origin"}
+
+    async def animals(request: web.Request) -> web.Response:
+        try:
+            if request.method == "POST":
+                # A non-simple request prevents cross-site form submission, including
+                # requests from another port on the same host. No CORS exceptions.
+                # TLS may end at a proxy. Never infer the public origin from forwarded headers.
+                expected = shadow.config.web.external_origin or f"{request.scheme}://{request.host}"
+                origin = request.headers.get("Origin")
+                if request.headers.get("X-Keystone-Review") != "1" or (origin is not None and origin != expected):
+                    raise web.HTTPForbidden()
+                if "animal" in request.match_info:
+                    await asyncio.to_thread(shadow.upload, request.match_info["animal"], await request.read())
+                else:
+                    data = await request.json()
+                    if not isinstance(data, dict):
+                        raise web.HTTPBadRequest()
+                    if data.get("action") == "preview":
+                        result = await asyncio.to_thread(shadow.preview, data)
+                        return web.json_response(result, headers=headers)
+                    if data.get("action") == "integration":
+                        await asyncio.to_thread(store.configure, data)
+                    else:
+                        await asyncio.to_thread(store.change, data)
+            snapshot = await asyncio.to_thread(store.snapshot)
+            snapshot["protectReady"] = shadow.protect_allowed(None)
+            return web.json_response(snapshot, headers=headers)
+        except (ValueError, KeyError, TypeError, sqlite3.IntegrityError, sqlite3.ProgrammingError):
+            return web.json_response({"error": "Check the values or refresh if the event has changed."}, status=400)
+        except (OSError, sqlite3.Error, RuntimeError):
+            return web.json_response({"error": "Animal storage or model unavailable."}, status=503)
+
+    async def photo(request: web.Request) -> web.Response:
+        info = request.match_info
+        image = await asyncio.to_thread(store.photo, info["kind"], info["key"])
+        if not image:
+            raise web.HTTPNotFound()
+        return web.Response(body=image, content_type="image/png", headers=headers)
+
+    async def retention(_app):
+        async def cleanup():
+            while True:
+                try:
+                    await asyncio.to_thread(store.prune)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Animal retention unavailable (%s)", type(exc).__name__)
+                await asyncio.sleep(3600)
+
+        task = asyncio.create_task(cleanup())
+        yield
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    app.cleanup_ctx.append(retention)
+    app.router.add_get("/api/animals", animals)
+    app.router.add_post("/api/animals", animals)
+    app.router.add_post("/api/animals/{animal}/photo", animals)
+    app.router.add_get("/api/animals/{kind:refs|detections}/{key}", photo)
+
+
 def create_status_app(
     status_provider: Callable[[], dict[str, Any]],
     events_provider: Callable[[], list[dict[str, Any]]] | None = None,
@@ -246,7 +316,12 @@ def create_status_app(
     history: HistoryStore | None = None,
     frame_cache: EventFrameCache | None = None,
     event_clips: EventClips | None = None,
+    animal_shadow: AnimalShadow | None = None,
     allowed_clients: Iterable[str] = (),
+    perception: PerceptionService | None = None,
+    external_origin: str = "",
+    vision_slot: Callable[[], AbstractAsyncContextManager[None]] | None = None,
+    ffmpeg: str = "ffmpeg",
 ) -> web.Application:
     networks = [parse_peer_network(entry) for entry in allowed_clients]
 
@@ -260,6 +335,19 @@ def create_status_app(
         return await handler(request)
 
     app = web.Application(middlewares=[only_allowed_clients] if networks else [])
+
+    register_routes(
+        app, perception, authorize=event_clips.authorize if event_clips else None,
+        external_origin=external_origin, vision_slot=vision_slot, ffmpeg=ffmpeg,
+    )
+    if perception is not None:
+        async def media_session(_app):
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=MEDIA_TIMEOUT_S)) as session:
+                perception.session = session
+                yield
+                await perception.close()
+
+        app.cleanup_ctx.append(media_session)
 
     if history is None and events_provider is None:
         raise ValueError("A history store or events provider is required")
@@ -373,6 +461,8 @@ def create_status_app(
             headers={"Content-Type": METRICS_CONTENT_TYPE, "Cache-Control": "no-store"},
         )
 
+    if animal_shadow is not None:
+        _animal_routes(app, animal_shadow)
     app.router.add_get("/", index)
     app.router.add_get("/api/status", api_status)
     app.router.add_get("/api/events", api_events)

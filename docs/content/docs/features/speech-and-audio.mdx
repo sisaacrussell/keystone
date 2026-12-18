@@ -81,12 +81,12 @@ OpenAI's hosted `whisper-1` is scheduled to shut down on February 26, 2027. See 
 | Key | Default | What it does |
 | --- | --- | --- |
 | `enabled` | `false` | Turns Speech-to-Text on. |
-| `backend` | `onnx` | `onnx` (local Whisper) or `openai` (`POST /v1/audio/transcriptions`). |
+| `backend` | `onnx` | `onnx` (local Whisper), `openvino` (native OpenVINO GenAI on an Intel GPU), or `openai` (`POST /v1/audio/transcriptions`). |
 | `model` | `whisper-base` | `onnx`: `whisper-tiny`, `whisper-base` or `whisper-small`. `openai`: the server's model ID. |
 | `quantization` | `int8` | `onnx`: `int8` (base about 77 MB, about 0.3 GiB RAM) or `fp32`. |
 | `cuda_encoder` | `false` | Opt in with `fp32` and `acceleration.provider: cuda`. |
-| `model_dir` | `<state_dir>/models/<model>` | Where the local model lives. |
-| `auto_download` | `true` | Downloads pinned, SHA-256-verified weights on first use. |
+| `model_dir` | `<state_dir>/models/<model>` for ONNX | The ONNX model folder. For `openvino`, you must set this to a local OpenVINO GenAI Whisper export directory. |
+| `auto_download` | `true` | Downloads pinned, SHA-256-verified ONNX weights on first use. For `openvino`, only the Silero VAD model downloads automatically. |
 | `language` | `""` | `""` auto-detects, or an ISO code such as `en`. |
 | `threads` | `2` | CPU threads for local Whisper. |
 | `base_url` | | `openai` backend server, such as `http://192.0.2.20:8000/v1`. |

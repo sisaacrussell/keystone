@@ -256,6 +256,8 @@ class PerceptionResult:
     tags: tuple[str, ...] = ()
     detections: tuple[BoundingBox, ...] = ()
     timings_ms: dict[str, float] = field(default_factory=dict)
+    # Local models ("detector", "embedder") that failed, so the result was described without them.
+    degraded: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -273,6 +275,7 @@ class PerceptionResult:
             "tags": list(self.tags),
             "detections": [d.to_dict() for d in self.detections],
             "timings_ms": dict(self.timings_ms),
+            **({"degraded": list(self.degraded)} if self.degraded else {}),
         }
 
     @classmethod
@@ -296,4 +299,5 @@ class PerceptionResult:
             tags=_tuple(data.get("tags")),
             detections=tuple(BoundingBox.from_dict(d) for d in data.get("detections") or ()),
             timings_ms={str(k): float(v) for k, v in (data.get("timings_ms") or {}).items()},
+            degraded=_tuple(data.get("degraded")),
         )

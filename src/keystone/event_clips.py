@@ -80,12 +80,17 @@ class EventClips:
         timer = asyncio.get_running_loop().call_later(_TTL, self._remove, event)
         self._exports[event] = Export(start_ms, data), timer
 
-    async def serve(self, request: web.Request) -> web.Response:
-        headers = {"Cache-Control": "no-store"}
+    def authorize(self, request: web.Request) -> bool:
+        """Reject invalid credentials and report whether a bearer token was required."""
         if self._authorization is not None and not hmac.compare_digest(
             request.headers.get("Authorization", "").encode(), self._authorization
         ):
-            raise web.HTTPUnauthorized(headers={**headers, "WWW-Authenticate": "Bearer"})
+            raise web.HTTPUnauthorized(headers={"Cache-Control": "no-store", "WWW-Authenticate": "Bearer"})
+        return self._authorization is not None
+
+    async def serve(self, request: web.Request) -> web.Response:
+        self.authorize(request)
+        headers = {"Cache-Control": "no-store"}
         event = request.match_info["event_id"]
         if event not in self._exports:
             raise web.HTTPNotFound(headers=headers)

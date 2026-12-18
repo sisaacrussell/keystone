@@ -63,6 +63,12 @@ Enable the smart detections you want on each camera. Package detection and all 9
 </Step>
 </Steps>
 
+## Parked vehicles [#parked-vehicles]
+
+Keystone stops reporting a vehicle after it stays still for `aiport.stationary_timeout_seconds` (12 seconds by default). Rain, glare or a passing object can hide part of a parked vehicle. If a corner stays in place as the detection box changes size, Keystone treats that as a change in visibility. It also checks for background detail that remains visible through changes in lighting.
+
+Keystone tracks each vehicle separately, so another vehicle can still trigger an event nearby. If the detector loses sight of a vehicle for long enough to forget it, seeing it again can start a new event.
+
 ## Camera motion events [#camera-motion-events]
 
 Frame-based detection is the default. To use a paired ONVIF camera's own start and end signals instead, set `aiport.camera_motion_events: auto` and restart Keystone.
@@ -288,9 +294,15 @@ If you ran the development experiment with `KEYSTONE_EXPERIMENT_CAMERA_CLOCK`, s
 
 Sub-stream relay is on by default. For paired ONVIF cameras, Keystone queries the camera's ONVIF Media service to find a lower-resolution H.264 sub-stream for Protect's `video2` (Medium/live grid) and `video3` (Low) channels, while keeping `video1` (High/recording) and local AI analysis on the full main stream.
 
-Keystone looks for the ONVIF service on ports 80, 8000, 8080 and 2020 (TP-Link Tapo), or 443 and 8443 for cameras paired over `rtsps://`. If discovery finds no matching sub-stream or the sub-stream fails to start, Keystone automatically keeps `video2`/`video3` on the main relay.
+Keystone looks for the ONVIF service on ports 80, 8000, 8080 and 2020 (TP-Link Tapo), or 443 and 8443 for cameras paired over `rtsps://`. If discovery finds no matching sub-stream or the sub-stream fails to start, Keystone automatically keeps `video2`/`video3` on the main relay. If an active sub-stream drops later (for example during a Wi-Fi or camera outage), Keystone falls back to the main relay and automatically retries sub-stream discovery once the main stream recovers, backing off (5 minutes, 15 minutes, then 1 hour) if the sub-stream fails while the main stream is healthy.
 
-Set `aiport.substream_discovery: false` (or `KEYSTONE_AIPORT_SUBSTREAM_DISCOVERY=false`) to disable sub-stream discovery on single-session Wi-Fi cameras.
+Set `aiport.substream_discovery: false` (or `KEYSTONE_AIPORT_SUBSTREAM_DISCOVERY=false`) to disable discovery globally. To skip discovery for a single camera, set `substream_discovery: false` under its MAC address in `cameras`. A per-camera `true` enables discovery even when the global setting is off.
+
+```yaml title="config.yaml"
+cameras:
+  "02:00:00:00:00:01":
+    substream_discovery: false
+```
 
 ## Camera names [#camera-names]
 

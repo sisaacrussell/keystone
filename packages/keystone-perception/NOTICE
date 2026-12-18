@@ -6,8 +6,8 @@ you may not use this file except in compliance with the License.
 
 This package is part of Keystone (https://github.com/seeARMS/keystone). It
 contains no camera-vendor protocol code, firmware, proprietary binaries, or
-model weights. Models used through its optional adapters are downloaded by the
-host application, not by this package.
+model weights. The optional ``[onnx]`` extra downloads pinned YOLOX and int8 CLIP
+weights on first use and checks their SHA-256 digests.
 
 Third-party model acknowledgments for the optional `[onnx]` adapters (used
 only when the host application supplies them):

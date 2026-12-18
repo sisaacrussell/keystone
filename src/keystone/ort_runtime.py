@@ -24,6 +24,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from keystone_perception.onnx_models import _cpu_isa, _probe_run
+
 from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_videotoolbox as probe_videotoolbox
 
@@ -732,21 +734,32 @@ class GpuWatchdog:
             self._losses.append(now)
             while self._losses and now - self._losses[0] > _LOSS_WINDOW_S:
                 self._losses.popleft()
-            if self.triggered or len(self._losses) < _LOSS_THRESHOLD:
+            if len(self._losses) < _LOSS_THRESHOLD:
+                return
+        self._trigger(
+            label,
+            error,
+            f"GPU context lost: {_LOSS_THRESHOLD} device-lost errors in {_LOSS_WINDOW_S:.0f} s "
+            f"(latest from {label}: {error.splitlines()[0][:300] if error else ''}). "
+            "Every GPU model in this process will keep failing until it restarts.",
+        )
+
+    def report_hang(self, label: str, provider: str, error: str) -> None:
+        """A GPU run never returned (stuck in the driver): only a new process frees its thread."""
+        if self.stopping or not provider_uses_gpu(provider):
+            return
+        self._trigger(label, error, f"GPU run stuck in {label}: {error[:300]}")
+
+    def _trigger(self, label: str, error: str, headline: str) -> None:
+        with self._lock:
+            if self.triggered:
                 return
             self.triggered = True
             self.loss_detected_at = _now_ms()
             self.loss_label = label
             self.loss_error = error[:_MAX_ERROR_CHARS]
             handler = self.handler if self.enabled else None
-        LOG.critical(
-            "GPU context lost: %d device-lost errors in %.0f s (latest from %s: %s). "
-            "Every GPU model in this process will keep failing until it restarts.",
-            _LOSS_THRESHOLD,
-            _LOSS_WINDOW_S,
-            label,
-            error.splitlines()[0][:300] if error else "",
-        )
+        LOG.critical("%s", headline)
         if not self.enabled:
             LOG.critical("acceleration.restart_on_gpu_loss is off; staying up with the GPU unusable.")
             return
@@ -779,11 +792,14 @@ class GpuWatchdog:
 GPU_WATCHDOG = GpuWatchdog()
 
 
-def _make_session_options(ort: Any, threads: int) -> Any:
+def _make_session_options(ort: Any, threads: int, *, allow_spinning: bool = True) -> Any:
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = max(1, int(threads))
     opts.inter_op_num_threads = 1
     opts.log_severity_level = 3
+    if not allow_spinning:
+        # Idle intra-op threads sleep instead of busy-waiting, leaving a small CPU quota to real work.
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
     opt_level = getattr(ort, "GraphOptimizationLevel", None)
     if opt_level is not None and hasattr(opt_level, "ORT_ENABLE_ALL"):
         opts.graph_optimization_level = opt_level.ORT_ENABLE_ALL
@@ -1041,11 +1057,12 @@ def _onnx_gpu_through_openvino_package(acceleration: AccelerationConfig | None, 
 
 
 def _cached_session(
-    ort: Any, path: Path, threads: int, cache_dir: Path | None, **providers: Any,
+    ort: Any, path: Path, threads: int, cache_dir: Path | None, *, allow_spinning: bool = True,
+    **providers: Any,
 ) -> Any:
-    """Keep optimized graphs specific to the source model, runtime and execution provider."""
+    """Keep optimized graphs specific to the source model, runtime, CPU and execution provider."""
     def load(source: Path, output: Path | None = None) -> Any:
-        opts = _make_session_options(ort, threads)
+        opts = _make_session_options(ort, threads, allow_spinning=allow_spinning)
         if output:
             opts.optimized_model_filepath = str(output)
         return ort.InferenceSession(str(source), opts, **providers)
@@ -1054,14 +1071,19 @@ def _cached_session(
         return load(path)
     try:
         stat = path.stat()
-        key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, platform.machine(), providers)
+        key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, platform.machine(), _cpu_isa(), providers)
         suffix = hashlib.sha256(repr(key).encode()).hexdigest()[:16]
         graph = cache_dir / f"{path.stem}-{ort.__version__}-{suffix}.onnx"
         if graph.is_file():
             try:
-                return load(graph)
+                session = load(graph)
+                # Only CPU graphs carry host-specific layouts. A GPU probe could trip the device watchdog.
+                if providers.get("providers") == [CPU_EP]:
+                    _probe_run(session)
+                return session
             except Exception:
-                LOG.warning("Rebuilding unreadable optimized model %s", graph.name)
+                session = None  # Release the failed model before loading its replacement.
+                LOG.warning("Rebuilding unusable optimized model %s", graph.name)
         cache_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cache_dir) as tmp:
             output = Path(tmp) / graph.name
@@ -1090,6 +1112,7 @@ def create_onnx_session(
     label: str = "",
     verify: Callable[[], None] | None = None,
     graph_cache_dir: Path | None = None,
+    allow_spinning: bool = True,
 ) -> tuple[GuardedSession, str]:
     """Return a guarded ONNX session and its initial provider label.
 
@@ -1097,6 +1120,7 @@ def create_onnx_session(
     ORT still handles provider errors and its own provider switches.
     ``verify`` runs before the model file is reopened to rebuild a CUDA or MIGraphX
     session after a fallback; it raises to keep the session on CPU.
+    ``allow_spinning=False`` stops idle intra-op threads from busy-waiting.
     """
     import onnxruntime as ort
 
@@ -1131,7 +1155,9 @@ def create_onnx_session(
     fallback_reason = None
 
     def create_cpu() -> Any:
-        return _cached_session(ort, Path(model_path), n_threads, graph_cache_dir, providers=[CPU_EP])
+        return _cached_session(
+            ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning, providers=[CPU_EP]
+        )
 
     def try_accelerated(
         ep: str, options: Callable[[], dict[str, str]], *, usable: bool = True
@@ -1146,7 +1172,7 @@ def create_onnx_session(
 
             def create(*, retry: bool = False) -> tuple[Any, str]:
                 session = _cached_session(
-                    ort, Path(model_path), n_threads, graph_cache_dir,
+                    ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning,
                     providers=[ep, CPU_EP],
                     provider_options=[options(), {}],
                 )
@@ -1271,7 +1297,7 @@ def create_onnx_session(
             with_load_config = "load_config" in options
             try:
                 sess = _cached_session(
-                    ort, Path(model_path), n_threads, graph_cache_dir,
+                    ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning,
                     providers=[OPENVINO_EP, CPU_EP],
                     provider_options=[options, {}],
                 )

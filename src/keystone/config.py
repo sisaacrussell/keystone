@@ -8,6 +8,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import socket
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
@@ -21,6 +22,7 @@ from keystone_perception.config import (
     normalize_camera_id,
 )
 from keystone_perception.config import VisionConfig as PerceptionVisionConfig
+from yarl import URL
 
 from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
@@ -66,21 +68,22 @@ def is_ubiquiti_mac(mac: str) -> bool:
 
 
 def non_ubiquiti_mac_hint(
-    mac: str, *, configured_mac: str, config_key: str, target: str
+    mac: str, *, configured_mac: str, config_key: str, state_dir: Path, target: str
 ) -> str:
     """Return an actionable hint when Protect 7.4.118+ refuses a non-Ubiquiti MAC."""
     if is_ubiquiti_mac(mac):
         return ""
-    reset_cmd = f"keystone reset-adoption --target {target} --yes"
+    reset_cmd = f"keystone reset-adoption --state-dir {shlex.quote(str(state_dir))} --target {target} --yes"
+    docs_hint = " (see https://keystone.armstr.ng/docs/troubleshooting/#protect-7-4-118-mac)"
     if configured_mac:
         return (
             f" — Protect 7.4.118+ refuses non-Ubiquiti MAC prefixes ({config_key}={mac}); "
             f"update {config_key} to a Ubiquiti OUI MAC (or clear {config_key} and run '{reset_cmd}'), "
-            "then restart Keystone to re-adopt in Protect"
+            f"then restart Keystone to re-adopt in Protect{docs_hint}"
         )
     return (
         f" — Protect 7.4.118+ refuses non-Ubiquiti MAC prefixes (MAC={mac}); "
-        f"stop Keystone, run '{reset_cmd}', restart, and re-adopt in Protect"
+        f"stop Keystone, run '{reset_cmd}', restart, and re-adopt in Protect{docs_hint}"
     )
 
 
@@ -243,11 +246,70 @@ def normalize_face_scan_rotations(
     return normalized
 
 
+CAMERA_CONFIDENCE_THRESHOLD_TYPES: tuple[str, ...] = ("person", "vehicle", "animal")
+
+
+def _parse_camera_float(
+    raw: Any, *, field_name: str, lo: float, hi: float
+) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{field_name} must be between {lo:g} and {hi:g} (got {raw!r})")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{field_name} must be between {lo:g} and {hi:g} (got {raw!r})"
+        ) from exc
+    if not math.isfinite(val) or not lo <= val <= hi:
+        raise ValueError(f"{field_name} must be between {lo:g} and {hi:g} (got {raw!r})")
+    return val
+
+
+def _parse_camera_confidence_threshold(
+    raw: Any, *, field_name: str
+) -> float | dict[str, float] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        if not raw:
+            raise ValueError(
+                f"{field_name} mapping must not be empty; valid keys: {CAMERA_CONFIDENCE_THRESHOLD_TYPES}"
+            )
+        parsed: dict[str, float] = {}
+        for key, value in raw.items():
+            if not isinstance(key, str):
+                raise ValueError(
+                    f"{field_name} keys must be one of {CAMERA_CONFIDENCE_THRESHOLD_TYPES} (got {key!r})"
+                )
+            norm = key.strip().lower()
+            if norm not in CAMERA_CONFIDENCE_THRESHOLD_TYPES:
+                raise ValueError(
+                    f"{field_name} keys must be one of {CAMERA_CONFIDENCE_THRESHOLD_TYPES} (got {key!r})"
+                )
+            if norm in parsed:
+                raise ValueError(f"{field_name} has duplicate key {norm!r}")
+            if value is None:
+                raise ValueError(
+                    f"{field_name}.{norm} must be between 0.05 and 0.99 (got None)"
+                )
+            val = _parse_camera_float(
+                value, field_name=f"{field_name}.{norm}", lo=0.05, hi=0.99
+            )
+            assert val is not None
+            parsed[norm] = val
+        return parsed
+    return _parse_camera_float(raw, field_name=field_name, lo=0.05, hi=0.99)
+
+
 @dataclass
 class CameraContextConfig:
     name: str = ""
     hint: str = ""
     face_scan_rotations: list[int] = field(default_factory=list)
+    confidence_threshold: float | dict[str, float] | None = None
+    substream_discovery: bool | None = None
 
 
 def lookup_camera_config(
@@ -322,6 +384,17 @@ class SearchConfig:
 
 
 @dataclass
+class AnimalReidConfig:
+    enabled: bool | None = None
+    review_days: int = 30
+    review_limit: int = 500
+    shadow: bool = False
+    min_similarity: float | None = None
+    min_margin: float | None = None
+    single_min_similarity: float | None = None
+
+
+@dataclass
 class FacesConfig:
     """Local face detection and recognition against a known-faces gallery."""
 
@@ -376,10 +449,10 @@ class SttConfig:
     """Native Protect Speech-to-Text (featureFlag supportTts / speechToText command)."""
 
     enabled: bool = False  # Off by default: avoids surprise model downloads and RAM use
-    backend: str = "onnx"  # "onnx" (local Whisper via onnxruntime) | "openai" (/v1/audio/transcriptions)
+    backend: str = "onnx"  # "onnx" | "openvino" (native GPU) | "openai" (/v1/audio/transcriptions)
     model: str = "whisper-base"  # onnx: whisper-tiny | whisper-base | whisper-small; openai: server model id
     quantization: str = "int8"  # onnx only: int8 (default, ~77 MB for base) | fp32
-    model_dir: str = ""  # Defaults to <state_dir>/models/<model>
+    model_dir: str = ""  # Defaults to <state_dir>/models/<model> for ONNX; required for OpenVINO
     auto_download: bool = True
     language: str = ""  # "" / "auto" = detect per 30 s window, or an ISO code such as "en"
     threads: int = 2
@@ -436,6 +509,7 @@ class WebConfig:
     bind_host: str = "127.0.0.1"
     port: int = 8088
     allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
+    external_origin: str = ""
 
 
 MIN_ANALYZE_WIDTH = 320
@@ -579,6 +653,7 @@ class Config:
     vision: VisionConfig = field(default_factory=VisionConfig)
     acceleration: AccelerationConfig = field(default_factory=AccelerationConfig)
     embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
+    animal_reid: AnimalReidConfig = field(default_factory=AnimalReidConfig)
     faces: FacesConfig = field(default_factory=FacesConfig)
     enhance: EnhanceConfig = field(default_factory=EnhanceConfig)
     stt: SttConfig = field(default_factory=SttConfig)
@@ -691,9 +766,29 @@ class Config:
                 entry.face_scan_rotations,
                 field_name=f"cameras.{key}.face_scan_rotations",
             )
+            entry.confidence_threshold = _parse_camera_confidence_threshold(
+                entry.confidence_threshold,
+                field_name=f"cameras.{key}.confidence_threshold",
+            )
+            if isinstance(entry.substream_discovery, str) and entry.substream_discovery.strip().lower() in _BOOL_STRINGS:
+                entry.substream_discovery = _as_bool(entry.substream_discovery)
+            if entry.substream_discovery is not None and not isinstance(entry.substream_discovery, bool):
+                raise ValueError(f"cameras.{key}.substream_discovery must be a boolean")
 
     def validate_web(self) -> None:
-        """Normalize web.allowed_clients (raises ValueError on invalid entries)."""
+        """Validate the public dashboard origin and normalize allowed clients."""
+        origin = self.web.external_origin
+        if origin != "":
+            try:
+                url = URL(origin)
+                if (
+                    url.scheme != "https" or str(url.origin()) != origin
+                    or "*" in origin or any(c.isspace() for c in origin)
+                ):
+                    raise ValueError
+            except (TypeError, ValueError) as exc:
+                raise ValueError("web.external_origin must be an exact HTTPS origin, e.g. https://dashboard.example") from exc
+
         try:
             self.web.allowed_clients = normalize_trusted_peers(self.web.allowed_clients)
         except ValueError as exc:
@@ -714,7 +809,9 @@ class Config:
         if stt.backend == "onnx":
             stt.model = normalize_stt_model(stt.model)
             stt.quantization = normalize_stt_quantization(stt.quantization)
-        elif stt.enabled and not stt.base_url:
+        elif stt.enabled and stt.backend == "openvino" and not stt.model_dir:
+            raise ValueError("stt.model_dir is required when stt.backend is 'openvino'")
+        elif stt.enabled and stt.backend == "openai" and not stt.base_url:
             raise ValueError("stt.base_url is required when stt.backend is 'openai'")
         stt.language = (stt.language or "").strip().lower()
         stt.threads = max(1, int(stt.threads))
@@ -1242,6 +1339,9 @@ class Config:
         self.vision.provider = self.vision.provider.strip().lower()
 
 
+_BOOL_STRINGS = frozenset({"1", "true", "yes", "on", "0", "false", "no", "off"})
+
+
 def _as_bool(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
@@ -1258,7 +1358,7 @@ def _as_str_list(val: str) -> list[str]:
 
 
 def _search_env_bool(value: str) -> bool:
-    if value.strip().lower() not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+    if value.strip().lower() not in _BOOL_STRINGS:
         raise ValueError("search translation environment settings must be boolean")
     return _as_bool(value)
 
@@ -1298,6 +1398,8 @@ def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, Ca
                 name=str(entry.get("name") or "").strip(),
                 hint=str(entry.get("hint") or "").strip(),
                 face_scan_rotations=entry.get("face_scan_rotations", []),
+                confidence_threshold=entry.get("confidence_threshold"),
+                substream_discovery=entry.get("substream_discovery"),
             )
     return parsed
 
@@ -1660,6 +1762,7 @@ def load_config(
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
+        ("WEB_EXTERNAL_ORIGIN", cfg.web, "external_origin", str),
     ]
     # Dotted paths of every nested section, so an option such as search.translation.enabled
     # can be reported; a top-level-only map raised KeyError for those at startup.
