@@ -6,7 +6,7 @@ APP_VERSION is the only copy of the version: run scripts/release.py to change it
 
 APP_NAME = "Keystone"
 APP_SLUG = "keystone"
-APP_VERSION = "0.1.14"
+APP_VERSION = "0.1.15"
 ENV_PREFIX = "KEYSTONE_"
 DEFAULT_HOSTNAME = "keystone"
 USER_AGENT = f"{APP_SLUG}/{APP_VERSION}"

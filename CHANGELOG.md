@@ -2,6 +2,34 @@
 
 Release notes for each Keystone version, newest first. When a release pull request merges, the Release workflow publishes its section as the GitHub release. Notes for releases before 0.1.8 are on the [releases page](https://github.com/seeARMS/keystone/releases).
 
+## 0.1.15
+
+### More accurate captions and fewer repeat alerts
+
+Keystone now pairs wide shots with close-ups from the same moment and tracks movement across frames. This helps it distinguish a car driving past from one parked in the driveway, even when a fast-moving car appears in only a few frames. (#397, #417, #427, #432)
+
+AI Port is less likely to send another alert when someone walks in front of a parked car and reveals it again. It also filters out translucent reflections that can look like wildlife. (#431, #415)
+
+### Per-camera controls
+
+Under `cameras.<camera-id>`, you can now customize three settings without changing other cameras.
+
+- Set `confidence_threshold` for all detections or separately for people, vehicles and animals. For example, `{person: 0.35}` makes a doorway camera more sensitive to people while keeping the global threshold for vehicles and animals. (#428)
+- Use `face_scan_rotations: [90]` to add a face scan rotated 90° clockwise for cameras that capture faces sideways. (#344)
+- Set `substream_discovery: false` to skip ONVIF substream discovery for a single AI Port camera. (#442)
+
+### Live video and event playback
+
+AI Port automatically reconnects when video stops arriving but audio continues. Integrations can now fetch a silent H.264 clip from `GET /api/events/{event_id}/clip.mp4` and use its start and end timestamps to align playback with the Protect event. (#389, #402)
+
+### Intel GPU support
+
+Set `stt.backend: openvino` to transcribe speech on an Intel GPU using a local OpenVINO GenAI Whisper export. ONNX remains the default. If a built-in OpenVINO caption stays stuck in the GPU driver for two minutes past its timeout, Keystone can now trigger a service restart. (#404, #441)
+
+### Standalone event analysis
+
+Developers can use [keystone-perception](https://github.com/seeARMS/keystone/tree/v0.1.15/packages/keystone-perception) as a Python library or HTTP server to analyze camera events without running UniFi Protect. The package is licensed under Apache 2.0. (#423)
+
 ## 0.1.14
 
 Restores compatibility with UniFi Protect 7.4.118+, improves AI Port live stream timing, mid-stream resolution changes, Intel VA-API decoding, face scans, thumbnail ranking, and animal false-positive filtering, and adds event frame caching and richer webhook/MQTT notifications.

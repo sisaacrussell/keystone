@@ -110,6 +110,9 @@ class DetectorConfig:
     # so a small animal in a 4K frame is not lost to the detector's downscaling.
     tile_min_side: int = 1280
     tile_overlap: float = 0.15
+    # At most this many frames are tiled, those nearest the middle of the frames the model sees
+    # (0 turns tiling off). Each costs four more detector passes.
+    tile_max_frames: int = 2
 
 
 @dataclass

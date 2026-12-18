@@ -99,10 +99,19 @@ def resolve_ipv4(host: str) -> str:
     return str(infos[0][4][0])
 
 
+def _enable_discovery_port_reuse(sock: socket.socket) -> None:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, "SO_REUSEPORT"):
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+
+
 def send_discovery_announce(
     target: DiscoveryTarget,
     controller_host: str,
     controller_port: int,
+    *,
+    source_port: int | None = DISCOVERY_PORT,
 ) -> tuple[str, int]:
     """Send a single unsolicited Ubiquiti v1 discovery packet directly to Protect's UDP socket."""
     if not 1 <= int(controller_port) <= 65535:
@@ -117,6 +126,13 @@ def send_discovery_announce(
     )
     dest = (dest_ip, int(controller_port))
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as udp_sock:
+        bind_port = int(source_port) if source_port is not None else 0
+        if 1 <= bind_port <= 65535:
+            _enable_discovery_port_reuse(udp_sock)
+            try:
+                udp_sock.bind(("0.0.0.0", bind_port))
+            except OSError as exc:
+                LOG.warning("Cannot bind UDP discovery source port %d (%s). Using an ephemeral port.", bind_port, exc)
         udp_sock.sendto(pkt, dest)
     return dest
 
@@ -219,12 +235,7 @@ class DiscoveryService:
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        if hasattr(socket, "SO_REUSEPORT"):
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-            except OSError:
-                pass
+        _enable_discovery_port_reuse(sock)
         sock.bind(("0.0.0.0", self._port))
         self._join_multicast(sock)
         sock.setblocking(False)

@@ -2275,3 +2275,317 @@ async def test_localized_animal_fallback_reaches_activity_and_callback(worker, e
     assert worker.notifier.notify.await_args.kwargs["description"] == caption
     assert not worker.recent_activity[0].get("wildlife")
     assert not {"dog", "fox", "chien"} & set(worker.recent_activity[0]["tags"])
+
+
+async def test_animal_shadow_isolated_from_callbacks(worker, caplog):
+    def detection(tracker, kind, size, confidence):
+        return dict(trackerID=tracker, objectType=kind, coord=[100, 100, size, size], confidence=confidence)
+
+    body = {
+        "ramType": "video", "reqUrl": "/export", "resUrl": "/result", "camera": "cam",
+        "event": "evt", "start": 1000, "end": 5000, "keyMoments": [3000],
+        "thumbnailMeta": [{"ts": 3000, "roi": [
+            detection(1, "animal", 200, .8), detection(1, "animal", 300, .9),
+            detection(2, "animal", 20, .95), detection(3, "vehicle", 200, .8),
+        ]}],
+    }
+    assert worker.animal_reid is None
+    await execute(worker, "recognizeKeyFrames", body)
+    assert not (worker.config.state_dir / "animal-reid").exists()
+    worker.animal_reid = Mock()
+    worker.animal_reid.submit.side_effect = RuntimeError("private data")
+    await execute(worker, "recognizeKeyFrames", body)
+    worker.animal_reid.submit.assert_called_once_with(
+        "evt", "cam", 1, 3000, b"frame", pytest.approx((.07, .07, .43, .43))
+    )
+    assert worker._post_ram_callback.await_count == 2
+    assert worker.notifier.notify.await_count == 2
+    assert "Animal shadow submission failed" in caplog.text
+    assert "private data" not in caplog.text
+
+
+@pytest.fixture
+def animal_summary(worker):
+    import json
+
+    import numpy as np
+
+    from keystone.animal_reid import AnimalShadow
+
+    cfg = worker.config
+    cfg.animal_reid.shadow = True
+    cfg.animal_reid.min_similarity = 0.6
+    cfg.animal_reid.min_margin = 0.1
+    shadow = worker.animal_reid = AnimalShadow(cfg)
+    shadow.directory.mkdir()
+    x, y = np.eye(2, 512)
+    with shadow.store.transaction() as db:
+        for key, name, vector in (("pet-one", "Maple", x), ("pet-two", "Pippin", y)):
+            db.execute("INSERT INTO animals VALUES(?,?,'cat')", (key, name))
+            for i in range(3):
+                db.execute("INSERT INTO refs VALUES(?,?,?,NULL,NULL)", (key + str(i), key, json.dumps(vector.tolist())))
+    shadow.store.configure(dict(
+        expected=shadow.store.integration._asdict(),
+        integration=dict(enabled=True, shadow=False, publish=True),
+    ))
+    shadow.protect_allowed = lambda camera: camera == "cam-pets"
+    shadow._session = Mock()
+    shadow._embed = Mock(side_effect=lambda _, row: {1: x, 2: y, 3: x, 4: (x+y)/2}[row["trackerID"]])
+    image = BytesIO()
+    Image.new("RGB", (200, 200)).save(image, "JPEG")
+    worker._fetch_bytes.return_value = worker._extract_frame.return_value = image.getvalue()
+    worker._classify_animal = AsyncMock(return_value=None)
+    worker.record_activity = AsyncMock()
+
+    async def describe(*args, **kwargs):
+        await shadow.close()
+        return VisionResult(description="Original text!  ", tags=["cat"])
+
+    worker.vision.describe.side_effect = describe
+    return shadow
+
+
+def animal_body(*trackers, kind="image"):
+    return caption_request("pets", kind)["payload"] | dict(
+        keyMoment=3000, postVLM=True, thumbnailMeta=[object_meta(i, 3000, "animal") for i in trackers]
+    )
+
+
+@pytest.mark.parametrize("kind", ["image", "video"])
+async def test_animal_summary_only_in_callback(worker, animal_summary, kind):
+    body = animal_body(1, 2, 3, 4, kind=kind)
+    worker.config.vision.language = "nl"
+    await execute(worker, "recognizeKeyFrames", body)
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert payload["description"] == "Original text!  Herkende huisdieren: Maple, Pippin."
+    assert "Maple" not in repr(payload["keyMomentsTags"])
+    assert worker.record_activity.await_args.args[0]["description"] == "Original text!  "
+    if kind == "video":
+        assert "Pippin" not in repr(payload["thumbnailTags"])
+        assert worker.notifier.notify.await_args.kwargs["description"] == "Original text!  "
+    worker.config.vision.language = "en"
+    await execute(worker, "recognizeKeyFrames", body)
+    assert worker._post_ram_callback.await_args.args[1]["description"].endswith("Recognized pets: Maple, Pippin.")
+    assert animal_summary._embed.call_count == 4
+    assert len(animal_summary.store.snapshot()["detections"]) == 4
+    assert worker._post_ram_callback.await_count == 2
+
+
+async def test_animal_summary_review_scope_and_profiles(worker, animal_summary):
+    s = animal_summary.store
+
+    async def caption(body):
+        await execute(worker, "recognizeKeyFrames", body)
+        return worker._post_ram_callback.await_args.args[1]["description"]
+
+    original = "Original text!  "
+    assert await caption(animal_body(1, 3)) == original + "Recognized pet: Maple."
+    assert await caption(animal_body(4)) == original
+    rejected = next(d for d in s.snapshot()["detections"] if d["trackerID"] == 4)
+    assert rejected["identity"] == "unknown" and rejected["bestCandidate"]
+    row = next(d for d in s.snapshot()["detections"] if d["trackerID"] == 1)
+    for review in ("unsure", "invalid", "foreign", "pet-two"):
+        s.change(dict(action="review", id=row["id"], review=review))
+        assert await caption(animal_body(1)) == original + ("Recognized pet: Pippin." if review == "pet-two" else "")
+    assert await caption(animal_body(3)) == original + "Recognized pet: Maple."
+    s.change(dict(action="rename", id="pet-two", name="Pippin Jr.", species="cat"))
+    assert await caption(animal_body(1)) == original + "Recognized pet: Pippin Jr."
+    req = on_demand_request("pets")["payload"]
+    req["payload"].update(cameraId="cam-pets", timestamp=3000, trackerID=1)
+    for extra in ({}, {"timestamp": 3001}, {"eventId": "other"}, {"cameraId": "other"}, {"trackerID": 99}):
+        await execute(worker, "RequestAI", req | {"payload": req["payload"] | extra})
+        assert worker._post_json_callback.await_args.args[1]["description"] == (
+            original if extra else original + "Recognized pet: Pippin Jr."
+        )
+    s.change(dict(action="delete", id="pet-two", confirm=True))
+    assert await caption(animal_body(1)) == original
+    assert animal_summary._embed.call_count == 3
+    assert next(d for d in s.snapshot()["detections"] if d["id"] == row["id"])["identity"] == "pet-one"
+
+
+async def test_animal_summary_corrected_unknown(worker, animal_summary):
+    store = animal_summary.store
+    await execute(worker, "recognizeKeyFrames", animal_body(4))
+    first = worker._post_ram_callback.await_args.args[1]
+    assert first["description"] == "Original text!  "
+    (miss,) = store.snapshot()["detections"]
+    assert miss["identity"] == "unknown"
+    store.change(dict(action="review", id=miss["id"], review="pet-one"))
+
+    req = on_demand_request("pets")["payload"]
+    req["payload"].update(cameraId="cam-pets", timestamp=3000, trackerID=4)
+    await execute(worker, "RequestAI", req)
+    assert worker._post_json_callback.await_args.args[1]["description"] == "Original text!  Recognized pet: Maple."
+    assert first["description"] == "Original text!  "
+    assert store.snapshot()["detections"] == [miss | {"review": "pet-one"}]
+
+
+async def test_animal_summary_permission_and_budget(worker, animal_summary):
+    s = animal_summary.store
+    body = animal_body(1)
+    for enabled, shadow, publish, post in [
+        (False, False, True, True), (True, True, True, True), (True, False, False, True),
+        (True, False, True, None), (True, False, True, False), (True, False, True, "true"),
+    ]:
+        s.configure(dict(expected=s.integration._asdict(), integration=dict(
+            enabled=enabled, shadow=shadow, publish=publish,
+        )))
+        await execute(worker, "recognizeKeyFrames", body | {"postVLM": post})
+        assert worker._post_ram_callback.await_args.args[1]["description"] == "Original text!  "
+        if not enabled:
+            animal_summary._embed.assert_not_called()
+    assert animal_summary._embed.call_count == 1
+    assert await animal_summary.description("text", "pets", "cam-pets", time.monotonic(), moment=3000) == "text"
+    worker.config.vision.allowed_cameras = ["other"]
+    await execute(worker, "recognizeKeyFrames", body)
+    assert "Maple" not in worker._post_ram_callback.await_args.args[1]["description"]
+
+
+async def test_animal_summary_no_vision_and_stored_repeat(worker, animal_summary):
+    from keystone.animal_reid import AnimalShadow
+
+    worker.vision.enabled = False
+    worker.config.vision.language = "Nederlands"
+    await execute(worker, "recognizeKeyFrames", animal_body(1))
+    assert worker._post_ram_callback.await_args.args[1]["description"] == "Herkend huisdier: Maple."
+    other = worker.animal_reid = AnimalShadow(worker.config)
+    other.store.prune()
+    other._session = Mock()
+    other._embed = Mock(side_effect=AssertionError)
+    other.protect_allowed = animal_summary.protect_allowed
+    await execute(worker, "recognizeKeyFrames", animal_body(1))
+    assert worker._post_ram_callback.await_args.args[1]["description"] == "Herkend huisdier: Maple."
+    other._embed.assert_not_called()
+    assert worker._post_ram_callback.await_count == 2
+
+
+@pytest.mark.parametrize("mode", ["late", "failed", "full", "cold"])
+async def test_animal_summary_fallback(worker, animal_summary, mode):
+    from threading import Event
+
+    gate = Event()
+    original = animal_summary._embed.side_effect
+    if mode == "late":
+        animal_summary._embed.side_effect = lambda *a: gate.wait(2) and original(*a)
+        worker.vision.describe.side_effect = None
+    elif mode == "failed":
+        animal_summary._embed.side_effect = RuntimeError("model unavailable")
+    elif mode == "cold":
+        animal_summary._session = None
+    else:
+        animal_summary._pending.extend([None] * 8)
+    try:
+        await execute(worker, "recognizeKeyFrames", animal_body(1))
+        assert "Maple" not in worker._post_ram_callback.await_args.args[1]["description"]
+    finally:
+        gate.set()
+        await animal_summary.close()
+    assert worker._post_ram_callback.await_count == 1
+    assert animal_summary._embed.call_count == (0 if mode == "full" else 1)
+    assert len(animal_summary.store.snapshot()["detections"]) == int(mode in ("late", "cold"))
+
+
+async def test_animal_summary_no_vision_timeout_keeps_local_result(worker, animal_summary):
+    from threading import Event
+
+    gate = Event()
+    embed = animal_summary._embed.side_effect
+    animal_summary._embed.side_effect = lambda *a: gate.wait(3) and embed(*a)
+    worker.vision.enabled = False
+    try:
+        async with asyncio.timeout(1):
+            await execute(worker, "recognizeKeyFrames", animal_body(1))
+        assert not animal_summary._task.done()
+        assert worker._post_ram_callback.await_args.args[1]["description"] == ""
+    finally:
+        gate.set()
+        await animal_summary.close()
+    assert animal_summary.store.snapshot()["detections"][0]["identity"] == "pet-one"
+    assert worker._post_ram_callback.await_count == animal_summary._embed.call_count == 1
+
+
+async def test_animal_summary_shadow_changed_during_lookup(worker, animal_summary, monkeypatch):
+    s = animal_summary.store
+    lookup = animal_summary._names
+
+    def change(*args):
+        names = lookup(*args)
+        assert names == ["Maple"]
+        old = s.integration._asdict()
+        s.configure(dict(expected=old, integration=old | {"shadow": True}))
+        return names
+
+    monkeypatch.setattr(animal_summary, "_names", change)
+    await execute(worker, "recognizeKeyFrames", animal_body(1))
+    assert s.integration.shadow
+    assert worker._post_ram_callback.await_args.args[1]["description"] == "Original text!  "
+
+
+@pytest.mark.parametrize("cold", [False, True])
+async def test_animal_reid_skips_box_before_first_video_frame(worker, animal_summary, cold):
+    if cold:
+        animal_summary._session = None
+    clip = MediaClip(b"mp4")
+    clip.lead_s = -3.0  # First frame at 4000 ms, after the detection at 3000 ms.
+    worker._fetch_bytes.return_value = clip
+    await execute(worker, "recognizeKeyFrames", animal_body(1, kind="video"))
+    await animal_summary.close()
+    animal_summary._embed.assert_not_called()
+    assert worker._post_ram_callback.await_args.args[1]["description"] == worker.notifier.notify.await_args.kwargs["description"]
+
+
+@pytest.mark.parametrize("visible", [True, False])
+async def test_animal_summary_respects_detail_review(worker, animal_summary, visible):
+    body = animal_body(1, kind="video")
+    body["thumbnailMeta"][0]["roi"].update(coord=[500, 200, 70, 80], subclass="cat")
+
+    async def describe(*args, **kwargs):
+        await animal_summary.close()
+        return VisionResult(
+            description="Cat in view." if visible else "No animal visible.",
+            subjects=["animal"] if visible else [], animals=["cat"] if visible else [],
+            animal_evidence="clear" if visible else "absent",
+        )
+
+    worker.vision.describe.side_effect = describe
+    await execute(worker, "recognizeKeyFrames", body)
+    assert worker.vision.describe.await_args.kwargs["single_animal"]
+    animal_summary._embed.assert_called_once()
+    summary = worker._post_ram_callback.await_args.args[1]["description"]
+    assert summary == ("Cat in view. Recognized pet: Maple." if visible else "No animal visible.")
+
+
+@pytest.mark.parametrize("worker", [1], indirect=True)
+async def test_dashboard_json_shares_caption_and_summary_capacity(worker):
+    from aiohttp.test_utils import TestClient, TestServer
+    from keystone_perception import PerceptionService
+
+    from keystone.web_ui import create_status_app
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def generate(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return {"data": []}
+
+    async def run_summary():
+        async with worker._vlm_gate.summary("event"):
+            assert release.is_set()
+
+    worker.vision.json_ready = True
+    worker.vision.generate_json = generate
+    app = create_status_app(
+        dict, list, perception=PerceptionService(worker.vision), vision_slot=worker.dashboard_vision_slot,
+    )
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(3):
+        request = asyncio.ensure_future(http.post("/v1/vlm/json", json={"prompt": "Count"}))
+        try:
+            await entered.wait()
+            waiting = asyncio.create_task(run_summary())
+            await asyncio.sleep(0)
+            assert not waiting.done()
+        finally:
+            release.set()
+        assert (await request).status == 200
+        await waiting

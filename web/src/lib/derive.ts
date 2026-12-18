@@ -1,4 +1,5 @@
-import { fmtAge, fmtBytes, fmtInt, fmtLatency, num } from "@/lib/format"
+import type { AnimalSummary } from "@/lib/animals"
+import { fmtAge, fmtDateTime, fmtBytes, fmtInt, fmtLatency, num } from "@/lib/format"
 import type {
   AccelerationStatus,
   AiPortStatus,
@@ -48,6 +49,7 @@ export interface ServiceView {
   progress?: { label: string; detail: string; pct: number }
   people?: { name: string; refs: number }[]
   rejections?: Chip[]
+  manageAnimals?: boolean
   disabledHint?: string
   notice?: string
   noticeLabel?: string
@@ -63,6 +65,7 @@ export type ServiceId =
   | "vision"
   | "search"
   | "faces"
+  | "animals"
   | "lpr"
   | "stt"
   | "enhance"
@@ -645,10 +648,61 @@ function isPre74Protect(version: string | undefined): boolean {
   return major < 7 || (major === 7 && minor < 4)
 }
 
+function animalService(status: KeystoneStatus, summary?: AnimalSummary | null): ServiceView {
+  const runtime = status.animalReid
+  const model = status.inference?.["pet-reid"]
+  const settings = summary?.integration
+  const enabled = settings?.enabled ?? runtime?.enabled ?? false
+  const failure = runtime?.loadError || (model?.failing || model?.consecutiveFailures
+    ? model.lastError || "Inference failed"
+    : summary === null ? "Animal review unavailable" : undefined)
+  const service: ServiceView = {
+    id: "animals",
+    title: "Animal recognition",
+    tone: "off",
+    state: "Off",
+    chips: [],
+    rows: [],
+    manageAnimals: Boolean(status.animalReview),
+    raw: { ...runtime, ...summary, model },
+  }
+  if (!enabled) {
+    if (!status.animalReview) service.disabledHint = "animal_reid.shadow: true"
+    return service
+  }
+  service.state = failure ? "Error" : runtime?.running ? "Running" : "Ready"
+  service.tone = failure ? "error" : runtime?.running ? "info" : "ok"
+  service.error = failure
+  service.chips.push({ label: "Pet Recognition Base" })
+  if (model?.provider) service.chips.push({ label: providerLabel(model.provider), tone: "info" })
+  if (summary) {
+    const { registered, photos, assigned, total, confirmed, averageMs } = summary
+    service.headline = `${fmtInt(registered)} ${registered === 1 ? "animal" : "animals"}`
+    service.headlineSub = `${fmtInt(photos)} ref photo${photos === 1 ? "" : "s"}`
+    service.stats = [
+      { label: "Auto ID", value: `${fmtInt(assigned)} / ${fmtInt(total)}` },
+      { label: "Unknown", value: fmtInt(total - assigned) },
+      { label: "Confirmed", value: fmtInt(confirmed) },
+    ]
+    if (averageMs != null) service.rows.push({ label: "Avg inference", value: fmtLatency(averageMs) })
+  }
+  const last = Math.max(model?.lastSuccessAt ?? 0, model?.lastErrorAt ?? 0)
+  if (last) service.rows.push({
+    label: "Last inference", value: new Date(last).toLocaleTimeString(), title: fmtDateTime(last),
+  })
+  if (settings) {
+    service.rows.push({ label: "Shadow mode", value: settings.shadow ? "On" : "Off" })
+    const publish = !settings.shadow && settings.publish && summary?.protectReady
+    if (publish != null) service.rows.push({ label: "Protect AI Summary", value: publish ? "On" : "Off" })
+  }
+  return service
+}
+
 export function deriveServices(
   status: KeystoneStatus,
   events: FeedEvent[],
   feed: FeedItem[],
+  animals?: AnimalSummary | null,
 ): ServiceView[] {
   const ctrl = obj<NonNullable<KeystoneStatus["control"]>>(status.control)
   const srch = obj<NonNullable<KeystoneStatus["search"]>>(status.search)
@@ -1136,7 +1190,7 @@ export function deriveServices(
     raw: status.enhance ?? {},
   }
 
-  const services = [control, aiport, vision, search, faces, plates, speech, enhance]
+  const services = [control, aiport, vision, search, faces, animalService(status, animals), plates, speech, enhance]
   return services.map((svc) => applyModelHealth(svc, status.inference))
 }
 

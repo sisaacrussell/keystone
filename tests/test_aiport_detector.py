@@ -112,6 +112,81 @@ def test_walker_who_turns_back_keeps_one_snapshot():
     assert len(leave["smartDetectSnapshots"]) == 1
 
 
+def _vehicle(left, top, right, bottom):
+    coords = (left, top, right - left, bottom - top)
+    return Detection("vehicle", 0.92, coords, tuple(v / 1000 for v in (left, top, right, bottom)))
+
+
+_PARKED = _vehicle(200, 200, 600, 600)
+_PARTIAL = _vehicle(205, 385, 455, 607)
+
+
+@pytest.mark.parametrize(("baseline", "changed"), [
+    (_PARKED, _PARTIAL),
+    (_vehicle(410, 120, 700, 310), _vehicle(180, 125, 695, 450)),  # more becomes visible
+    (_vehicle(100, 500, 200, 580), _vehicle(140, 502, 202, 579)),  # distant, side occluded
+    (_vehicle(300, 200, 700, 600), _vehicle(302, 205, 697, 460)),  # lower edge lost
+])
+def test_partial_vehicle_views_do_not_wake_a_parked_track(baseline, changed):
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer())
+    tracker.seed_baseline([baseline], wall_ms=0)
+    for step, detections in enumerate([[changed], [], [changed], [changed], [baseline]], 1):
+        assert tracker.update(detections, b"", wall_ms=step * 500, stream_ms=step * 500) == []
+    assert not tracker.active
+
+
+def test_partial_views_allow_parking_and_a_real_departure():
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), stationary_timeout_ms=2000)
+    edges = []
+    for step, det in enumerate([_PARKED, _PARTIAL] * 2 + [_PARTIAL, _PARKED] * 2):
+        ms = 1000 + step * 500
+        for event in tracker.update([det], b"", wall_ms=ms, stream_ms=ms):
+            if event["edgeType"] != "moving":
+                edges.append((ms, event["edgeType"]))
+    assert edges == [(1000, "enter"), (3000, "leave")]
+    (departure,) = tracker.update([_vehicle(360, 200, 760, 600)], b"", wall_ms=5000, stream_ms=5000)
+    assert departure["edgeType"] == "enter"
+
+
+def test_resize_alone_cannot_confirm_a_vehicle_matching_the_background():
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer())
+    for step, det in enumerate([_PARTIAL, _PARKED, _PARTIAL, _PARKED, _vehicle(350, 200, 750, 600)], 1):
+        events = tracker.update(
+            [det], b"", wall_ms=step * 500, stream_ms=step * 500,
+            box_motion_fn=lambda _: True, box_foreground_fn=lambda _: False,
+        )
+        assert [e["edgeType"] for e in events] == (["enter"] if step == 5 else [])
+
+
+@pytest.mark.parametrize(("parked", "moving"), [
+    (_vehicle(300, 300, 500, 500), _vehicle(220, 220, 580, 580)),  # approaching head-on
+    (_vehicle(0, 300, 180, 500), _vehicle(0, 300, 420, 500)),  # moving into view
+    (_vehicle(600, 400, 900, 1000), _vehicle(600, 720, 900, 1000)),  # leaving the frame
+])
+def test_perspective_and_frame_clipping_still_wake_vehicles(parked, moving):
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer())
+    tracker.seed_baseline([parked], wall_ms=0)
+    events = tracker.update([moving], b"", wall_ms=500, stream_ms=500)
+    assert [e["edgeType"] for e in events] == ["enter"]
+
+
+def test_vehicle_translation_with_slight_size_jitter_still_wakes():
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer())
+    tracker.seed_baseline([_PARKED], wall_ms=0)
+    moved = _vehicle(248, 200, 656, 600)
+    assert tracker.update([moved], b"", wall_ms=500, stream_ms=500) == []
+    (event,) = tracker.update([moved], b"", wall_ms=1000, stream_ms=1000)
+    assert event["edgeType"] == "enter"
+
+
+def test_another_vehicle_can_arrive_beside_a_partially_visible_one():
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer())
+    tracker.seed_baseline([_PARKED], wall_ms=0)
+    other = _vehicle(550, 300, 900, 650)
+    (event,) = tracker.update([other, _PARTIAL], b"", wall_ms=500, stream_ms=500)
+    assert [d["coord"] for d in event["descriptors"]] == [list(other.box_1000)]
+
+
 def test_vehicle_that_parks_and_drives_off_is_reported_once():
     tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer())
     frame = _frame("blue")

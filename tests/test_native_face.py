@@ -16,7 +16,12 @@ from aiohttp.test_utils import TestServer
 from PIL import Image
 
 from keystone.aiport import AiPortService, PairedCameraState
-from keystone.aiport_detector import Detection, SmartDetectTracker, SnapshotRingBuffer
+from keystone.aiport_detector import (
+    Detection,
+    SmartDetectTracker,
+    SnapshotRingBuffer,
+    YoloxDetector,
+)
 from keystone.config import CameraContextConfig, Config, FacesConfig, load_config
 from keystone.control import ControlService, DeviceStateStore
 from keystone.face import (
@@ -492,7 +497,7 @@ async def test_recognize_keyframes_without_native_faces_keeps_legacy_upload(tmp_
 
 
 class _FakeDetector:
-    async def detect(self, frame):
+    async def detect(self, frame, *, confidence_threshold: float | None = None):
         return []
 
 
@@ -834,3 +839,133 @@ async def test_aiport_face_scan_rotations_per_camera_and_default_off(tmp_path):
 
     # Unconfigured camera gets empty tuple (); MAC-keyed gets (90,); Protect-ID-keyed gets (60, 90).
     assert rec.calls == [(1, ()), (1, (90,)), (1, (60, 90))]
+
+
+def test_yolox_detector_confidence_threshold_override_leaves_default_unchanged(tmp_path):
+    det = YoloxDetector(model_dir=tmp_path, auto_download=False, confidence_threshold=0.45)
+
+    class _FakeSession:
+        def run(self, _out, _inp):
+            # Three cells: person 0.40, car (vehicle) 0.75, dog (animal) 0.70.
+            arr = np.zeros((1, det._grids.shape[1], 85), dtype=np.float32)
+            # Cell 0: COCO 0 (person) -> 0.80 * 0.50 = 0.40
+            arr[0, 0, 0:2] = 2.0
+            arr[0, 0, 2:4] = 2.5
+            arr[0, 0, 4] = 0.80
+            arr[0, 0, 5 + 0] = 0.50
+            # Cell 1: COCO 2 (car -> vehicle) -> 0.90 * 0.8333 = 0.75
+            arr[0, 1, 0:2] = 6.0
+            arr[0, 1, 2:4] = 2.5
+            arr[0, 1, 4] = 0.90
+            arr[0, 1, 5 + 2] = 0.75 / 0.90
+            # Cell 2: COCO 16 (dog -> animal) -> 0.80 * 0.875 = 0.70
+            arr[0, 2, 0:2] = 10.0
+            arr[0, 2, 2:4] = 2.5
+            arr[0, 2, 4] = 0.80
+            arr[0, 2, 5 + 16] = 0.70 / 0.80
+            return [arr]
+
+    det._session = _FakeSession()
+    frame = _jpeg(640, 480)
+    # Default 0.45 keeps vehicle (0.75) and animal (0.70), drops person (0.40).
+    assert sorted(d.object_type for d in det._detect_sync(frame)) == ["animal", "vehicle"]
+
+    # Scalar override 0.35 keeps all three.
+    found = det._detect_sync(frame, confidence_threshold=0.35)
+    assert sorted(d.object_type for d in found) == ["animal", "person", "vehicle"]
+    person_det = next(d for d in found if d.object_type == "person")
+    assert abs(person_det.confidence - 0.40) < 1e-5
+
+    # Per-type override: lower person to 0.35, raise vehicle to 0.85, omit animal (falls back to 0.45).
+    per_type = {"person": 0.35, "vehicle": 0.85}
+    typed = det._detect_sync(frame, confidence_threshold=per_type)
+    assert sorted(d.object_type for d in typed) == ["animal", "person"]
+    typed_crop = det._detect_crops_sync(
+        frame, [(0.0, 0.0, 1.0, 1.0)], confidence_threshold=per_type
+    )
+    assert sorted(d.object_type for d in typed_crop) == ["animal", "person"]
+
+    # Per-type override covering all 3 types above default drops everything below each class floor.
+    strict = {"person": 0.35, "vehicle": 0.85, "animal": 0.85}
+    assert [d.object_type for d in det._detect_sync(frame, confidence_threshold=strict)] == ["person"]
+    assert det._detect_sync(frame, confidence_threshold={"person": 0.80, "vehicle": 0.85, "animal": 0.85}) == []
+
+    # Empty mapping falls back to default 0.45; detector default itself is unchanged.
+    assert sorted(d.object_type for d in det._detect_sync(frame, confidence_threshold={})) == [
+        "animal",
+        "vehicle",
+    ]
+    assert det.confidence_threshold == 0.45
+    assert sorted(d.object_type for d in det._detect_sync(frame)) == ["animal", "vehicle"]
+
+
+@pytest.mark.parametrize("override", [{"person": 0.35}, {"vehicle": 0.85}])
+def test_yolox_per_type_threshold_includes_exact_float32_cutoff(tmp_path, override):
+    det = YoloxDetector(model_dir=tmp_path, auto_download=False, confidence_threshold=0.35)
+
+    class _FakeSession:
+        def run(self, _out, _inp):
+            arr = np.zeros((1, det._grids.shape[1], 85), dtype=np.float32)
+            arr[0, 0, :6] = [2, 2, 2.5, 2.5, 1, 0.35]  # person at the cutoff
+            return [arr]
+
+    det._session = _FakeSession()
+    frame = _jpeg()
+    expected = det._detect_sync(frame)
+    assert [d.object_type for d in expected] == ["person"]
+    assert det._detect_sync(frame, confidence_threshold=override) == expected
+
+
+async def test_aiport_per_camera_confidence_threshold_and_mac_protect_precedence(tmp_path):
+    class _SpyDetector:
+        nms_threshold = 0.45
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, float | dict[str, float] | None]] = []
+
+        async def detect(
+            self,
+            image_bytes: bytes,
+            *,
+            confidence_threshold: float | dict[str, float] | None = None,
+        ):
+            self.calls.append(("detect", confidence_threshold))
+            return []
+
+    frame = _jpeg()
+    det = _SpyDetector()
+    svc = _aiport(tmp_path, recognizer=_FakeFaceRecognizer([]))
+    svc.detector = det  # type: ignore[assignment]
+    # Dual-key camera: MAC sets per-type map; Protect ID sets rotations=[90] and scalar 0.40.
+    # Each option resolves independently with MAC taking precedence over Protect ID.
+    svc.config.cameras["02:11:22:33:44:AA"] = CameraContextConfig(
+        confidence_threshold={"person": 0.35, "vehicle": 0.85, "animal": 0.85}
+    )
+    svc.config.cameras["6b039e9301c6cf03e415a5aa"] = CameraContextConfig(
+        face_scan_rotations=[90], confidence_threshold=0.40
+    )
+    svc.config.cameras["6b039e9301c6cf03e415a5bb"] = CameraContextConfig(confidence_threshold=0.42)
+    svc._update_camera_names(
+        [
+            {"id": "6b039e9301c6cf03e415a5aa", "mac": "02:11:22:33:44:AA", "name": "Dual"},
+            {"id": "6b039e9301c6cf03e415a5bb", "mac": "02:11:22:33:44:BB", "name": "ProtectOnly"},
+        ]
+    )
+
+    assert svc._camera_confidence_threshold("0211223344AA") == {
+        "person": 0.35,
+        "vehicle": 0.85,
+        "animal": 0.85,
+    }
+    assert svc._camera_face_scan_rotations("0211223344AA") == (90,)
+    assert svc._camera_confidence_threshold("0211223344BB") == 0.42
+    assert svc._camera_confidence_threshold("0211223344CC") is None
+
+    for dev_id in ("0211223344CC", "0211223344AA", "0211223344BB"):
+        cam = PairedCameraState(device_id=dev_id, stream_url="rtsp://x", enabled_types={"person"})
+        await svc._detect_objects(cam, frame, 100.0, [])
+    assert det.calls == [
+        ("detect", None),
+        ("detect", {"person": 0.35, "vehicle": 0.85, "animal": 0.85}),
+        ("detect", 0.42),
+    ]

@@ -20,7 +20,11 @@ def test_core_imports_and_runs_without_onnxruntime():
         import keystone_perception
         from keystone_perception import FrameInput, PerceptionRequest, analyze_event
         from keystone_perception import onnx_adapters, vlm, wildlife, crops, reflection, motion_detector
-        from keystone_perception import cloud_adapters, server
+        from keystone_perception import cloud_adapters, server, local_models
+        from pathlib import Path
+        built = local_models.local_models(Path("models"), env={})
+        assert set(built) == {"detectors", "embedders"}
+        assert set(built["detectors"]) == {"yolox"} and set(built["embedders"]) == {"clip"}
         assert server.build_service(server.ServerSettings(), vision_client=object()).available_detectors == ["none", "motion_diff"]
         from keystone_perception.vlm import VisionResult
 

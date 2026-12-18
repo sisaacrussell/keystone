@@ -63,7 +63,7 @@ async def test_small_tracked_animal_gets_close_ups_and_a_direction():
     assert kwargs["frame_offsets_s"] == [0.0, 0.5, 1.0]
     assert set(kwargs["detail_regions"]) == {0, 2} and kwargs["single_animal"] is True
     assert kwargs["people"] == ["Alex"] and kwargs["vehicles"] == ["ABC123"]
-    assert kwargs["hint"].startswith("Backyard camera. These observations track one subject.")
+    assert kwargs["hint"].startswith("Camera: Backyard camera. These observations track one subject.")
     assert "moves left to right" in kwargs["hint"]
     assert result.evidence_frame_id == "f0"
     assert result.animal.species == "fox" and result.animal.is_predator

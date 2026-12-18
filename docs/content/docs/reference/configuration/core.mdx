@@ -81,7 +81,7 @@ The virtual AI Key (`UP-AI-KEY`, `0xa5f0`).
 | `mgmt_port` | `8080` | `KEYSTONE_DEVICE_MGMT_PORT` | AI Key adoption management HTTPS (`/api/info`, `/api/adopt`, `/api/readopt`) |
 | `discovery_enabled` | `true` | `KEYSTONE_DEVICE_DISCOVERY_ENABLED` | Answer Ubiquiti UDP `10001` discovery. Set `false` on extra instances in the same host network namespace, so only one process owns UDP `10001`, and adopt them by IP. |
 | `discovery_port` | `10001` | — | UDP discovery port |
-| `discovery_controller_port` | `0` | `KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT` | Protect's UDP discovery port for cross-VLAN adoption (on the console: `ss -ulpn \| grep unifi-protect`). While unadopted, Keystone sends periodic unicast discovery packets to it and stops once all enabled targets are adopted. `0` disables. Range `0`–`65535`. Remove it after adopting. |
+| `discovery_controller_port` | `0` | `KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT` | Protect's ephemeral UDP discovery port for cross-VLAN adoption (on the console: `ss -ulpn \| grep unifi-protect`). Protect picks a new port on each restart or update. Keystone sends unicast discovery to the old port without warning until you update or remove this value. Announcements stop once all enabled targets are adopted. `0` disables. Range `0`–`65535`. Remove it after adopting. |
 | `username` | `ubnt` | `KEYSTONE_DEVICE_USERNAME` | Initial adoption username |
 | `password` | `ubnt` | `KEYSTONE_DEVICE_PASSWORD` | Initial adoption password. Protect rotates it on adoption, after which Keystone rejects factory credentials. A custom value disables the factory `ubnt`/`ui` fallbacks. |
 | `sync_postgres_password` | `false` | `KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD` | Sync the rotated password to PostgreSQL's `unifi-protect` role, which Find Anything on Protect 7.3+ needs. Every installer and image turns it on. |
@@ -114,17 +114,20 @@ The local status dashboard, `/api/status` and Prometheus `/metrics`. See [Dashbo
 | `enabled` | `true` | `KEYSTONE_WEB_ENABLED` | Serve the dashboard. Disable it, or give each instance a distinct `port`, when several Keystone processes share a host. |
 | `bind_host` | `127.0.0.1` | `KEYSTONE_WEB_BIND_HOST` | Localhost by default, so captions and metadata are not exposed unauthenticated on the LAN. Set `0.0.0.0` only on a trusted management network or behind an authenticating reverse proxy. |
 | `port` | `8088` | `KEYSTONE_WEB_PORT` | Dashboard port |
+| `external_origin` | `""` | `KEYSTONE_WEB_EXTERNAL_ORIGIN` | If a proxy terminates TLS, set the exact browser origin for Animals edits, e.g. `https://dashboard.example:8443`. Omit paths, trailing slashes and the default port. Empty uses the request scheme and host. Keystone ignores forwarded headers. |
 | `allowed_clients` | `[]` | `KEYSTONE_WEB_ALLOWED_CLIENTS` | Optional IPs/CIDRs allowed to open the dashboard; other clients get `403` everywhere except `/healthz`. Empty allows any client. Keystone checks the connecting address, so behind a reverse proxy list the proxy and restrict browsers at the proxy. Comma-separated in the variable. |
 
 ## cameras [#cameras]
 
-Optional per-camera names, spatial hints and face-scan overrides, keyed by UniFi Protect camera ID (AI Port `name` and `face_scan_rotations` also match a paired camera MAC when `controller.api_key` is not set). Hints help the vision model tell entering from exiting, toward from away from the house, or passing street traffic. Find camera IDs in the Keystone status dashboard or Protect URLs; they also appear as `cam=` in Keystone's event log lines. No environment variable.
+Optional per-camera names, spatial hints and AI Port / face-scan overrides, keyed by UniFi Protect camera ID (AI Port also matches a paired camera MAC when `controller.api_key` is not set). When a camera matches both a MAC-keyed entry and a Protect-ID-keyed entry, each option is resolved independently with the MAC entry taking precedence; options left unset on the MAC entry fall through to the Protect ID entry, then to the default. Hints help the vision model tell entering from exiting, toward from away from the house, or passing street traffic. Find camera IDs in the Keystone status dashboard or Protect URLs; they also appear as `cam=` in Keystone's event log lines. No environment variable.
 
 | Key | Default | Description |
 | --- | --- | --- |
 | `cameras.<camera-id>.name` | empty | Display name. On AI Port cameras, an explicit name here takes precedence over the name from `controller.api_key`. |
 | `cameras.<camera-id>.hint` | empty | Layout hint added to caption prompts for that camera. A plain string value for the camera ID is also read as its hint. |
 | `cameras.<camera-id>.face_scan_rotations` | `[]` | Extra clockwise face-detector angles in degrees (up to 4 integer values in `-180..180`; `0` is ignored) for tilted or ceiling-corner cameras where faces appear sideways in the frame. Multiples of `90` use lossless transposes. Boxes and landmarks map back into original image coordinates before NMS and alignment; person detection, Protect coordinates and other cameras are untouched. See [Tilted or ceiling-corner cameras](/docs/features/face-recognition/#tilted-cameras). |
+| `cameras.<camera-id>.confidence_threshold` | empty (`aiport.confidence_threshold`) | Per-camera AI Port YOLOX confidence threshold (`0.05`–`0.99`), overriding `aiport.confidence_threshold` only on that camera. Accepts either a single number (applies to all object types) or a per-type mapping with keys `person`, `vehicle`, and/or `animal` (omitted types keep `aiport.confidence_threshold`), for example `{person: 0.35, vehicle: 0.85, animal: 0.85}` on an indoor doorway camera while outdoor cameras stay at `0.55`. Avoid very low values such as `0.25`, which can produce false YOLOX detections on empty frames. |
+| `cameras.<camera-id>.substream_discovery` | `aiport.substream_discovery` | Override ONVIF substream discovery for a paired AI Port camera. Set `false` to skip discovery or `true` to enable it even when the global setting is off. See [Substreams](/docs/features/third-party-cameras/#substreams). |
 
 ```yaml title="config.yaml"
 cameras:
@@ -137,6 +140,10 @@ cameras:
   cam_ceiling_corner:
     name: Ceiling Corner
     face_scan_rotations: [90]
+    confidence_threshold:
+      person: 0.35
+      vehicle: 0.85
+      animal: 0.85
 ```
 
 ## vehicles [#vehicles]

@@ -8,11 +8,12 @@ import re
 import urllib.parse
 from pathlib import Path
 
+import pytest
 from aiohttp import web
 
 from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_flv import FlvStreamRelay, MotionVideoBuffer, VaapiTranscode, build_flv_tag
-from keystone.config import Config
+from keystone.config import Config, load_config
 from keystone.onvif_substream import (
     _MAX_SOAP_RESPONSE_BYTES,
     OnvifProfile,
@@ -817,6 +818,80 @@ async def test_substream_discovery_yaml_string_coercion(tmp_path: Path, monkeypa
         await svc._stop_camera_pipelines(svc._cameras["CAM_OFF"])
 
 
+@pytest.mark.parametrize(
+    ("global_enabled", "camera_setting", "expected_discovery", "expected_skip_logs"),
+    [
+        (True, "substream_discovery: false", False, 1),
+        (False, "substream_discovery: true", True, 0),
+        (True, 'substream_discovery: "false"', False, 1),
+        (False, "substream_discovery: false", False, 0),
+        (True, "name: Garden", True, 0),
+        (False, "name: Garden", False, 0),
+        (True, "substream_discovery: null", True, 0),
+    ],
+)
+async def test_aiport_camera_substream_discovery_override(
+    tmp_path: Path, monkeypatch, caplog, global_enabled, camera_setting,
+    expected_discovery, expected_skip_logs,
+):
+    calls = []
+
+    async def fake_discover(stream_url: str, *, main_width: int):
+        calls.append(stream_url)
+
+    monkeypatch.setattr("keystone.aiport.discover_onvif_substream", fake_discover)
+    monkeypatch.setattr(AiPortService, "_ensure_analyzer", lambda self, cam: None)
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"state_dir: {tmp_path / 'state'}\n"
+        "device: {enabled: false, advertise_ip: 127.0.0.1}\n"
+        "aiport:\n"
+        "  enabled: true\n"
+        "  camera_motion_events: off\n"
+        f"  substream_discovery: {str(global_enabled).lower()}\n"
+        'cameras:\n  "aa:bb:cc:dd:ee:01":\n'
+        f"    {camera_setting}\n",
+        encoding="utf-8",
+    )
+    warnings: list[str] = []
+    cfg = load_config(path, use_env=False, yaml_warnings=warnings)
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    device_id = "AABBCCDDEE01"
+    stream_url = "rtsp://127.0.0.1/main"
+    payload = {"deviceID": device_id, "streamUrl": stream_url, "audio": False}
+
+    try:
+        with caplog.at_level("INFO", logger="keystone.aiport"):
+            await svc._handle_onvif_stream_control(payload)
+            if not expected_discovery:
+                await svc._handle_onvif_stream_control(payload)
+        task = svc._cameras[device_id].substream_task
+        if task is not None:
+            await task
+        assert calls == ([stream_url] if expected_discovery else [])
+        assert not warnings
+        assert sum(
+            message.startswith(f"ONVIF substream discovery disabled for camera {device_id} ")
+            for message in caplog.messages
+        ) == expected_skip_logs
+    finally:
+        await svc.stop()
+
+
+@pytest.mark.parametrize("invalid_value", ['"maybe"', "3"])
+def test_camera_substream_discovery_rejects_invalid_yaml_value(tmp_path: Path, invalid_value):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "device: {advertise_ip: 127.0.0.1}\n"
+        'cameras:\n  "aa:bb:cc:dd:ee:01":\n'
+        f"    substream_discovery: {invalid_value}\n",
+        encoding="utf-8",
+    )
+    message = "cameras.aa:bb:cc:dd:ee:01.substream_discovery must be a boolean"
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        load_config(path, use_env=False, yaml_warnings=[])
+
+
 async def test_flv_relay_wait_until_ready_fails_fast_and_fires_on_unavailable(tmp_path: Path):
     """A failing substream relay fails wait_until_ready quickly and invokes on_unavailable."""
     import stat
@@ -1021,3 +1096,195 @@ def test_discover_substream_default_ports_include_tapo_onvif_port(monkeypatch):
 
     assert result is None
     assert probed == [80, 8000, 8080, 2020]
+
+
+async def test_substream_recovers_after_coincident_outage(tmp_path: Path, monkeypatch):
+    """After a coincident outage falls back to main, substream re-attaches once main recovers."""
+    from keystone import aiport as aiport_mod
+
+    discover_calls = 0
+
+    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+        nonlocal discover_calls
+        discover_calls += 1
+        return OnvifSubstream(
+            url=stream_url.replace("stream1", "stream2"),
+            profile_token="profile_2",
+            width=640,
+            height=360,
+            fps=20,
+            bitrate_kbps=512,
+        )
+
+    async def fake_ready(self: FlvStreamRelay, *, timeout: float = 15.0, max_failures: int = 2) -> bool:
+        return True
+
+    monkeypatch.setattr("keystone.aiport.discover_onvif_substream", fake_discover)
+    monkeypatch.setattr(FlvStreamRelay, "start", lambda self: None)
+    monkeypatch.setattr(FlvStreamRelay, "wait_until_ready", fake_ready)
+    monkeypatch.setattr(AiPortService, "_ensure_analyzer", lambda self, cam: None)
+    monkeypatch.setattr(aiport_mod, "_SUBSTREAM_RECOVERY_OUTAGE_DELAY_S", 0.0)
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+
+    try:
+        await svc._handle_onvif_stream_control(
+            {
+                "deviceID": "CAM_OUTAGE",
+                "streamUrl": "rtsp://127.0.0.1:554/stream1",
+                "width": 2560,
+                "height": 1440,
+                "fps": 20,
+                "audio": False,
+            }
+        )
+        cam = svc._cameras["CAM_OUTAGE"]
+        sink = {"avSerializer": {"destinations": ["tcp://127.0.0.1:7550"], "parameters": {"streamName": "s"}}}
+        await svc._handle_change_video_settings(
+            {"deviceID": "CAM_OUTAGE", "video": {"video1": sink, "video2": sink, "video3": sink}}
+        )
+        assert cam.substream_task is not None
+        await cam.substream_task
+        assert cam.substream_ready is True
+        assert cam.substream_relay is not None
+        assert set(cam.substream_relay.active_channels) == {"video2", "video3"}
+        assert discover_calls == 1
+
+        # Simulate a coincident outage: main relay is unestablished/failing when substream falls back.
+        assert cam.relay is not None
+        cam.relay._stream_established = False
+        cam.relay._consecutive_failures = 3
+        cam.substream_recovery_failures = 2  # Prior healthy-main failures must be reset by outage.
+        assert cam.substream_relay._on_unavailable is not None
+        cam.substream_relay._on_unavailable()
+        assert cam.substream_fallback_task is not None
+        await cam.substream_fallback_task
+
+        assert cam.substream_relay is None
+        assert cam.substream_ready is False
+        assert cam.substream_recovery_failures == 0
+        assert set(cam.relay.active_channels) == {"video1", "video2", "video3"}
+        assert cam.substream_retry_task is not None
+        assert not cam.substream_retry_task.done()
+
+        # While main is still down, discovery must not run yet, and a repeated identical
+        # OnvifStreamControl must not cancel the pending recovery task.
+        retry_task = cam.substream_retry_task
+        await svc._handle_onvif_stream_control(
+            {
+                "deviceID": "CAM_OUTAGE",
+                "streamUrl": "rtsp://127.0.0.1:554/stream1",
+                "width": 2560,
+                "height": 1440,
+                "fps": 20,
+                "audio": False,
+            }
+        )
+        assert cam.substream_retry_task is retry_task
+        assert not retry_task.done()
+        await asyncio.sleep(0.05)
+        assert discover_calls == 1
+
+        # Main relay recovers (delivers AVC sequence header + keyframe).
+        cam.relay._consecutive_failures = 0
+        cam.relay._stream_established = True
+        cam.relay._media_changed.set()
+
+        await asyncio.wait_for(cam.substream_retry_task, timeout=2.0)
+        assert discover_calls == 2
+        assert cam.substream_ready is True
+        assert cam.substream_relay is not None
+        assert cam.relay.active_channels == ["video1"]
+        assert set(cam.substream_relay.active_channels) == {"video2", "video3"}
+    finally:
+        await svc._stop_camera_pipelines(svc._cameras["CAM_OUTAGE"])
+
+
+async def test_substream_healthy_main_fallback_backs_off_and_stops(tmp_path: Path, monkeypatch):
+    """When main stays healthy during substream failure (#409), retries back off and eventually stop."""
+    from keystone import aiport as aiport_mod
+
+    discover_calls = 0
+    probe_should_succeed = True
+    sleep_delays: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+        nonlocal discover_calls
+        discover_calls += 1
+        return OnvifSubstream(
+            url=stream_url.replace("stream1", "stream2"),
+            profile_token="profile_2",
+            width=640,
+            height=360,
+            fps=20,
+            bitrate_kbps=512,
+        )
+
+    async def fake_ready(self: FlvStreamRelay, *, timeout: float = 15.0, max_failures: int = 2) -> bool:
+        if not probe_should_succeed:
+            self.last_error = "500 ServerInternal"
+            return False
+        return True
+
+    async def recording_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr("keystone.aiport.discover_onvif_substream", fake_discover)
+    monkeypatch.setattr(FlvStreamRelay, "start", lambda self: None)
+    monkeypatch.setattr(FlvStreamRelay, "wait_until_ready", fake_ready)
+    monkeypatch.setattr(AiPortService, "_ensure_analyzer", lambda self, cam: None)
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+
+    try:
+        await svc._handle_onvif_stream_control(
+            {
+                "deviceID": "CAM_SINGLE",
+                "streamUrl": "rtsp://127.0.0.1:554/stream1",
+                "width": 2560,
+                "height": 1440,
+                "fps": 20,
+                "audio": False,
+            }
+        )
+        cam = svc._cameras["CAM_SINGLE"]
+        sink = {"avSerializer": {"destinations": ["tcp://127.0.0.1:7550"], "parameters": {"streamName": "s"}}}
+        await svc._handle_change_video_settings(
+            {"deviceID": "CAM_SINGLE", "video": {"video1": sink, "video2": sink, "video3": sink}}
+        )
+        assert cam.substream_task is not None
+        await cam.substream_task
+        assert cam.substream_ready is True
+        assert discover_calls == 1
+
+        # Main stream is healthy when substream fails, and subsequent probes keep failing.
+        assert cam.relay is not None
+        cam.relay._stream_established = True
+        cam.relay._consecutive_failures = 0
+        probe_should_succeed = False
+        monkeypatch.setattr(aiport_mod.asyncio, "sleep", recording_sleep)
+
+        assert cam.substream_relay is not None and cam.substream_relay._on_unavailable is not None
+        cam.substream_relay._on_unavailable()
+        assert cam.substream_fallback_task is not None
+        await cam.substream_fallback_task
+
+        assert cam.substream_retry_task is not None
+        await asyncio.wait_for(cam.substream_retry_task, timeout=2.0)
+
+        assert [d for d in sleep_delays if d >= 1.0] == list(aiport_mod._SUBSTREAM_RECOVERY_BACKOFF_S)
+        assert discover_calls == 1 + len(aiport_mod._SUBSTREAM_RECOVERY_BACKOFF_S)
+        assert cam.substream_ready is False
+        assert cam.substream_relay is None
+        assert set(cam.relay.active_channels) == {"video1", "video2", "video3"}
+    finally:
+        await svc._stop_camera_pipelines(svc._cameras["CAM_SINGLE"])
+

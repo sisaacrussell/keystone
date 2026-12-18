@@ -8,8 +8,15 @@ reflections, prompts a vision-language model and grounds its answer (vehicle
 makes, wildlife species), and returns one canonical `PerceptionResult`.
 
 The core needs only Pillow, NumPy and aiohttp. Heavy models plug in through
-adapters (`ObjectDetector`, `MultimodalEmbedder`, `VisionTransport`); the
-`[onnx]` extra adds ONNX Runtime for hosts that run YOLOX or CLIP locally.
+adapters (`ObjectDetector`, `MultimodalEmbedder`, `VisionTransport`). The
+`[onnx]` extra adds ONNX Runtime and registers YOLOX and int8 CLIP loaders, so
+`PERCEPTION_MODEL_DIR` enables the `yolox` detector and `clip` embedder without
+installing the Keystone application:
+
+```sh
+pip install 'keystone-perception[onnx]'
+PERCEPTION_MODEL_DIR=/path/to/models python -m keystone_perception.server --port 8799
+```
 
 ```python
 from keystone_perception import FrameInput, PerceptionRequest, VisionConfig, analyze_event

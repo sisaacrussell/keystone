@@ -39,6 +39,10 @@ dev = [
 [project.urls]
 Repository = "https://github.com/seeARMS/keystone"
 
+# python -m keystone_perception.server offers these models when PERCEPTION_MODEL_DIR is set.
+[project.entry-points."keystone_perception.local_models"]
+keystone_perception = "keystone_perception.local_models:local_models"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

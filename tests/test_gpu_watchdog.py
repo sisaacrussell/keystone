@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -35,17 +34,6 @@ LATER = (
     "OpenVINO-EP-subgraph_7 node. Exception from src/plugins/intel_gpu/src/runtime/ocl/ocl_common.hpp:56:\n"
     "[GPU] CL_OUT_OF_RESOURCES exception."
 )
-
-
-@pytest.fixture
-def watchdog(tmp_path: Path) -> Iterator[tuple[GpuWatchdog, list[int]]]:
-    """The process-wide watchdog, configured on a temp state dir with a recording handler."""
-    calls: list[int] = []
-    GPU_WATCHDOG.reset()
-    GPU_WATCHDOG.handler = calls.append
-    GPU_WATCHDOG.configure(tmp_path, enabled=True, max_restarts=3, window_minutes=30)
-    yield GPU_WATCHDOG, calls
-    GPU_WATCHDOG.reset()
 
 
 def test_classifies_device_lost_errors_and_gpu_providers() -> None:
@@ -86,6 +74,18 @@ def test_ignores_cpu_sessions_and_unrelated_errors(watchdog: tuple[GpuWatchdog, 
         wd.report("clip:vision", GPU, "Got invalid dimensions for input")
     assert calls == []
     assert wd.status()["lossDetectedAt"] is None
+
+
+def test_a_stuck_gpu_run_restarts_at_once(watchdog: tuple[GpuWatchdog, list[int]]) -> None:
+    wd, calls = watchdog
+    wd.report_hang("vlm:qwen3-vl-2b", "OpenVINOExecutionProvider(CPU)", "stuck")  # no GPU context to renew
+    assert calls == []
+    wd.report_hang("vlm:qwen3-vl-2b", GPU, "did not return 120 s after it was cancelled")
+    wd.report_hang("vlm:qwen3-vl-2b", GPU, "again")  # one restart per process
+    assert calls == [GPU_LOSS_EXIT_CODE]
+    status = wd.status()
+    assert status["lossModel"] == "vlm:qwen3-vl-2b" and "did not return" in status["lossError"]
+    assert status["recentRestarts"] == 1  # counts toward the same restart-loop guard
 
 
 def test_disabled_watchdog_reports_but_never_exits(tmp_path: Path) -> None:

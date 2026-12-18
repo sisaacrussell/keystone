@@ -16,7 +16,13 @@ from environment variables, and the main ones can be overridden on the command l
     A Workers AI multimodal embedding model; enables the ``workers_ai`` embedder.
 ``PERCEPTION_MODEL_DIR``
     Where local ONNX models live; enables ``yolox`` and ``clip`` when ONNX Runtime is installed
-    and a ``keystone_perception.local_models`` entry point provides them (Keystone does).
+    and a ``keystone_perception.local_models`` entry point provides them. This package registers
+    one with the ``[onnx]`` extra (see :mod:`keystone_perception.local_models`). It reads
+    ``PERCEPTION_YOLOX_VARIANT``, ``PERCEPTION_ORT_THREADS`` and ``PERCEPTION_ORT_SPINNING``.
+``PERCEPTION_MAX_CONCURRENT_ANALYSES``
+    How many requests may run detection or crop embedding at once (default 0: no limit).
+``PERCEPTION_TILE_MAX_FRAMES``
+    How many frames of an animal event may get the 2x2 tiled detector pass (default 2, 0 turns it off).
 """
 
 from __future__ import annotations
@@ -40,10 +46,12 @@ from .cloud_adapters import WorkersAiDetrDetector, WorkersAiEmbedder, workers_ai
 from .config import (
     DEFAULT_OLLAMA_URL,
     DEFAULT_VISION_MODEL,
+    DetectorConfig,
     EngineConfig,
     VisionConfig,
     WildlifeConfig,
 )
+from .media_ops import register_routes
 from .onnx_adapters import onnx_available
 from .pipeline import PerceptionService, UnsupportedAdapterError
 from .types import ENGINE_VERSION, SCHEMA_VERSION, PerceptionRequest
@@ -87,12 +95,22 @@ class ServerSettings:
     model_dir: str = ""
     cache_dir: str = ""
     preload: str = ""
+    max_concurrent_analyses: int = 0
+    tile_max_frames: int = DetectorConfig.tile_max_frames
     wildlife: WildlifeConfig = field(default_factory=WildlifeConfig)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> ServerSettings:
         def get(*names: str) -> str:
             return next((env[n].strip() for n in names if env.get(n, "").strip()), "")
+
+        def count(name: str, default: int) -> int:
+            raw = get(name)
+            if not raw:
+                return default
+            if not raw.isdigit():
+                raise ValueError(f"{name} must be 0 or a positive integer (got {raw!r})")
+            return int(raw)
 
         provider = get("PERCEPTION_VLM_PROVIDER").lower() or "ollama"
         return cls(
@@ -107,6 +125,8 @@ class ServerSettings:
             embed_model=get("PERCEPTION_EMBED_MODEL"),
             cache_dir=get("PERCEPTION_CACHE_DIR"),
             preload=get("PERCEPTION_PRELOAD"),
+            max_concurrent_analyses=count("PERCEPTION_MAX_CONCURRENT_ANALYSES", 0),
+            tile_max_frames=count("PERCEPTION_TILE_MAX_FRAMES", DetectorConfig.tile_max_frames),
             wildlife=WildlifeConfig(
                 min_score=float(get("PERCEPTION_WILDLIFE_MIN_SCORE") or WildlifeConfig.min_score),
                 min_background_margin=float(get("PERCEPTION_WILDLIFE_MIN_BG_MARGIN") or WildlifeConfig.min_background_margin),
@@ -177,8 +197,12 @@ def build_service(
     client = vision_client or VisionClient(vision)
     # The engine picks frames by the same vision limits the client applies.
     wildlife = replace(settings.wildlife, cache_dir=settings.cache_dir or None)
+    config = EngineConfig(
+        vision=vision, wildlife=wildlife, detector=DetectorConfig(tile_max_frames=settings.tile_max_frames)
+    )
     return PerceptionService(
-        client, config=EngineConfig(vision=vision, wildlife=wildlife), detectors=detectors, embedders=embedders
+        client, config=config, detectors=detectors, embedders=embedders,
+        max_concurrent_analyses=settings.max_concurrent_analyses,
     )
 
 
@@ -257,11 +281,19 @@ async def analyze(request: web.Request) -> web.Response:
     except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
         LOG.warning("Perception request failed: %s", exc)
         return _error(502, f"Upstream request failed: {type(exc).__name__}: {exc}"[:400])
-    return web.json_response(result.to_dict())
+    except Exception as exc:
+        # Name the class only: callers log it, and messages can echo request details.
+        LOG.exception("Perception analysis failed")
+        return _error(500, f"Perception analysis failed: {type(exc).__name__}")
+    response = web.json_response(result.to_dict())
+    if result.degraded:
+        response.headers["X-Perception-Degraded"] = ",".join(result.degraded)
+    return response
 
 
 def create_app(service: PerceptionService, settings: ServerSettings) -> web.Application:
     app = web.Application(client_max_size=MAX_REQUEST_BYTES)
+    register_routes(app, service)
     app[SERVICE] = service
     app[SETTINGS] = settings
     app.router.add_get("/healthz", healthz)

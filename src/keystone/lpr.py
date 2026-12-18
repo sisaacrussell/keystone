@@ -924,6 +924,10 @@ _PLATE_NMS_IOU = 0.4
 _MAX_PLATES_PER_REGION = 3
 _MIN_ASPECT = 0.8  # w/h; motorcycle plates are close to square
 _MAX_ASPECT = 6.5
+# Protect burns the camera name and date into a strip 2-3% of the frame high at the top or
+# bottom edge (#419). A real plate sits low on a much taller vehicle, so a plate box that lies
+# entirely within this margin is the overlay text.
+_OVERLAY_BAND = 0.04
 _CROP_JPEG_MAX_SIDE = 320
 
 FrameInput = tuple[int | None, bytes, Sequence[tuple[int, tuple[float, float, float, float]]]]
@@ -1259,6 +1263,8 @@ class LicensePlateRecognizer:
                 if min(pw, ph) < int(self.config.min_plate_px) or not _MIN_ASPECT <= pw / ph <= _MAX_ASPECT:
                     continue
                 norm = (box_px[0] / fw, box_px[1] / fh, box_px[2] / fw, box_px[3] / fh)
+                if norm[3] <= _OVERLAY_BAND or norm[1] >= 1.0 - _OVERLAY_BAND:
+                    continue
                 dup = next((i for i, f in enumerate(found) if _iou(f[0], norm) > _PLATE_NMS_IOU), None)
                 if dup is not None:
                     if score > found[dup][1]:

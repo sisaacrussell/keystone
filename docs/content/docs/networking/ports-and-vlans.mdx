@@ -29,7 +29,7 @@ When Keystone and your Protect console share one flat LAN, there is nothing to c
 | Protect ↔ Keystone | `UDP 10001` | Ubiquiti v1 LAN discovery (required for initial AI Key adoption; Protect probes from an ephemeral UDP port) |
 | Keystone → Protect | `UDP <Protect ephemeral port>` | Optional unicast cross-VLAN discovery (`keystone announce` / `device.discovery_controller_port`, initial adoption only) |
 
-Protect always adopts an AI Key on `8080`, adopts an AI Port on `443` and connects to the search database on `5432`. None of these can be changed, and all three must be on the same IP address. If another service on the host already uses one of them, see [shared Docker hosts](/docs/install/docker/#shared-docker-hosts) or [Kubernetes and dedicated IPs](/docs/networking/kubernetes-and-dedicated-ips/).
+For HTTPS adoption, Protect uses `8080` for an AI Key and `443` for an AI Port. It connects to the search database on `5432`. None of these can be changed, and all three must be on the same IP address. If another service on the host already uses one of them, see [shared Docker hosts](/docs/install/docker/#shared-docker-hosts) or [Kubernetes and dedicated IPs](/docs/networking/kubernetes-and-dedicated-ips/).
 
 ## Adopting across VLANs [#adopting-across-vlans]
 
@@ -75,6 +75,8 @@ Allow UDP from Keystone → Protect on that port.
 ### Send the announcement
 
 While Keystone is running, send a discovery packet. Replace `<PROTECT_UDP_PORT>` with the port from the first step.
+
+Keystone sends from `device.discovery_port` (UDP `10001` by default). If the command cannot bind that port, it warns and sends from an ephemeral port that Protect may ignore.
 
 <Tabs items={['Docker Compose', 'Unraid', 'Home Assistant OS', 'Linux / Proxmox LXC', 'macOS Homebrew', 'Manual Python']}>
 <Tab value="Docker Compose">
@@ -161,11 +163,13 @@ device:
 
 In a container you can set `KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT=<PROTECT_UDP_PORT>` in its environment instead of editing the file.
 
+Protect picks a new UDP discovery port each time it starts, including after an update. Keystone keeps sending to the old port without warning until you update or remove the setting. Look up the new port if you still need discovery, or remove the setting once adoption is complete.
+
 Keystone sends periodic unicast discovery packets while it is unadopted and stops automatically once all enabled targets are adopted. In most setups, the one-shot `keystone announce` command is simpler because it needs no file edits or restart.
 
 ### AI Key and AI Port together [#ai-port-discovery]
 
-When `aiport.enabled: true`, the same announcement covers both the AI Key and the AI Port. Verify that both appear in Protect's **UniFi Devices** list, or in Keystone's dashboard or `/api/status`.
+When `aiport.enabled: true`, the same announcement covers both the AI Key and the AI Port. Verify that both appear in Protect's **UniFi Devices** list, or in Keystone's dashboard or `/api/status`. If native UniFi cameras later appear disabled in **AI Port → Pair Camera** with *"This camera has been enhanced by AI Key."*, see [AI Port pairing blocked by AI Key](/docs/troubleshooting/#aiport-enhanced-by-ai-key).
 
 ## When the Protect console is also the router [#console-as-router]
 

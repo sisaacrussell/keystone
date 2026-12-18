@@ -12,6 +12,8 @@ Descriptions need a vision model. Run one with Ollama on a computer with a GPU, 
 
 By default, Keystone sends up to 3 chronological frames to the vision model. It uses Protect detection timestamps to cover different phases of an event and requests short additional clips when selected frames are outside the primary export. When detection timestamps are sparse, Keystone samples around the event's key moment.
 
+A car can pass through the view between samples. If it appears in just one frame and the others are empty, Keystone asks the model to describe a passing vehicle. A single still can show the car’s appearance and location but cannot establish that it parked or arrived.
+
 Keystone maps the resulting caption and tags onto Protect's built-in tag vocabulary (`ramTags`, 5,375 tags such as `tesla`, `ups`, `dog`, `backpack` and `red`), so Protect's filters and automations work with it. Optional [camera layout hints](#camera-hints) and recent sightings from other cameras give the model more context.
 
 <VisionPipelineDiagram />

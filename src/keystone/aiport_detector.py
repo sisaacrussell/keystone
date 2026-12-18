@@ -8,7 +8,7 @@ import logging
 import math
 import urllib.request
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from io import BytesIO
@@ -22,13 +22,15 @@ from keystone_perception.color import (
     classify_person_color,
     classify_vehicle_color,
 )
+from keystone_perception.model_assets import YOLOX_SHA256, YOLOX_URLS
+from keystone_perception.onnx_models import _build_yolox_grids, _nms
 from keystone_perception.reflection import EXPOSURE_GRID_SHAPE
 from keystone_perception.reflection import exposure_gain as _exposure_gain
 from keystone_perception.reflection import roi_bounds as _roi_bounds
 from PIL import Image
 
 from .aiport_camera_clock import frame_clock_changed
-from .aiport_motion import MATCH_GATE, Kinematics, box_geometry, min_cost_matching, prior_for
+from .aiport_motion import MATCH_GATE, Box, Kinematics, box_geometry, min_cost_matching, prior_for
 from .brand import USER_AGENT
 from .config import DEFAULT_THUMBNAIL_PRIORITY, AccelerationConfig
 from .face import DetectedFace, crop_square_jpeg
@@ -37,32 +39,6 @@ from .native_face import build_face_track_attributes, face_mask, link_person_tra
 from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
-
-YOLOX_URLS: dict[str, tuple[str, int]] = {
-    "yolox_tiny": (
-        "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_tiny.onnx",
-        416,
-    ),
-    "yolox_s": (
-        "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.onnx",
-        640,
-    ),
-    "yolox_m": (
-        "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_m.onnx",
-        640,
-    ),
-    "yolox_l": (
-        "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_l.onnx",
-        640,
-    ),
-}
-
-YOLOX_SHA256: dict[str, str] = {
-    "yolox_tiny": "427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7",
-    "yolox_s": "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063",
-    "yolox_m": "21ff6cfdeb53b013bac2249599e55f00bff3cfdfdab37ed7a4620818c1d15b3f",
-    "yolox_l": "7860ae79de6c89a3c1eb72ae9a2756c0ccfbe04b7791bb5880afabd97855a411",
-}
 
 
 def _download_verified(url: str, dest: Path, expected_sha256: str) -> None:
@@ -94,8 +70,10 @@ _MIN_BOX_PX_AT_REF_WIDTH = 12.0
 # to come back where the object left. Below 0.5 two fragments are taken to be different objects.
 _SAME_APPEARANCE = 0.8
 _DIFFERENT_APPEARANCE = 0.5
-# Near the border a person may need a few samples to step into view and give a usable color crop.
-_REENTRY_BORDER = 0.005
+# Edges this close to the image boundary may be clipped by the camera.
+_FRAME_BORDER = 0.005
+# Allow detector jitter at a fixed vehicle corner, relative to the more complete view.
+_VEHICLE_EDGE_TOLERANCE = 1 / 8
 _REENTRY_REVIEW_MS = 2_500
 # Fragments this close in time can be merged at leave on position alone (about two missed samples).
 _STITCH_GAP_MS = 2_000
@@ -165,6 +143,28 @@ def _box_center_shift(
     return math.hypot(dx, dy)
 
 
+def _vehicle_resized_in_place(a: Box, b: Box) -> bool:
+    """A partial view can change a vehicle's extent while one corner stays put.
+
+    Require an unclipped edge to agree on each axis. A frame boundary can also
+    stay fixed as a vehicle drives into view, and is not evidence of stillness.
+    """
+    resized = False
+    for i in (0, 1):
+        lo, hi = a[i], a[i + 2]
+        new_lo, new_hi = b[i], b[i + 2]
+        tolerance = _VEHICLE_EDGE_TOLERANCE * max(hi - lo, new_hi - new_lo)
+        lo_shift, hi_shift = abs(lo - new_lo), abs(hi - new_hi)
+        fixed_lo = min(lo, new_lo) > _FRAME_BORDER and lo_shift <= tolerance
+        fixed_hi = max(hi, new_hi) < 1 - _FRAME_BORDER and hi_shift <= tolerance
+        if not (fixed_lo or fixed_hi):
+            return False
+        # Translation and head-on motion move opposite edges by similar amounts.
+        if abs(lo_shift - hi_shift) > tolerance / 2:
+            resized = True
+    return resized
+
+
 def _frame_edges(box: tuple[float, float, float, float]) -> set[tuple[str, int]]:
     """Frame edges a box touches, with tenths of the edge its span covers (within its size, at most 12%)."""
     x1, y1, x2, y2 = box
@@ -203,41 +203,6 @@ def _decode_rgb(frame_bytes: bytes) -> Image.Image | None:
         return None
 
 
-def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.45) -> list[int]:
-    if len(boxes) == 0:
-        return []
-    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
-    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
-    order = scores.argsort()[::-1]
-    keep: list[int] = []
-    while order.size > 0:
-        i = int(order[0])
-        keep.append(i)
-        if order.size == 1:
-            break
-        xx1 = np.maximum(x1[i], x1[order[1:]])
-        yy1 = np.maximum(y1[i], y1[order[1:]])
-        xx2 = np.minimum(x2[i], x2[order[1:]])
-        yy2 = np.minimum(y2[i], y2[order[1:]])
-        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
-        iou = inter / np.maximum(1e-6, areas[i] + areas[order[1:]] - inter)
-        order = order[1:][iou <= iou_thresh]
-    return keep
-
-
-def _build_yolox_grids(input_size: int) -> tuple[np.ndarray, np.ndarray]:
-    grids: list[np.ndarray] = []
-    strides: list[np.ndarray] = []
-    for stride in (8, 16, 32):
-        h = input_size // stride
-        w = input_size // stride
-        yv, xv = np.meshgrid(np.arange(h), np.arange(w), indexing="ij")
-        grid = np.stack((xv, yv), axis=2).reshape(1, -1, 2).astype(np.float32)
-        grids.append(grid)
-        strides.append(np.full((1, grid.shape[1], 1), stride, dtype=np.float32))
-    return np.concatenate(grids, axis=1), np.concatenate(strides, axis=1)
-
-
 class YoloxDetector:
     """Thread-safe Apache-2.0 YOLOX detector running on ONNX Runtime."""
 
@@ -252,6 +217,7 @@ class YoloxDetector:
         nms_threshold: float = 0.45,
         cache_dir: Path | None = None,
         acceleration: AccelerationConfig | None = None,
+        allow_spinning: bool = True,
     ) -> None:
         if variant not in YOLOX_URLS:
             raise ValueError(f"Unsupported YOLOX variant {variant!r}; expected {sorted(YOLOX_URLS)}")
@@ -264,6 +230,7 @@ class YoloxDetector:
         self.nms_threshold = nms_threshold
         self.cache_dir = cache_dir
         self.acceleration = acceleration
+        self.allow_spinning = allow_spinning
 
         self._session: Any = None
         self._input_name: str = "images"
@@ -295,6 +262,7 @@ class YoloxDetector:
         self._session, _ = create_onnx_session(
             self.model_path,
             threads=self.threads,
+            allow_spinning=self.allow_spinning,
             acceleration=self.acceleration,
             graph_cache_dir=self.cache_dir,
             allow_openvino=True,
@@ -315,19 +283,35 @@ class YoloxDetector:
             self.threads,
         )
 
-    async def detect(self, image_bytes: bytes) -> list[Detection]:
+    async def detect(
+        self,
+        image_bytes: bytes,
+        *,
+        confidence_threshold: float | Mapping[str, float] | None = None,
+    ) -> list[Detection]:
         await self.prepare()
-        return await asyncio.to_thread(self._detect_sync, image_bytes)
+        return await asyncio.to_thread(
+            self._detect_sync, image_bytes, confidence_threshold=confidence_threshold
+        )
 
     async def detect_crops(
-        self, image_bytes: bytes, crops: Sequence[tuple[float, float, float, float]],
+        self,
+        image_bytes: bytes,
+        crops: Sequence[tuple[float, float, float, float]],
+        *,
+        confidence_threshold: float | Mapping[str, float] | None = None,
     ) -> list[Detection]:
         """Detect inside normalized [x1, y1, x2, y2] crops, with boxes on the whole image.
 
         Objects cut by a crop edge inside the image are dropped: the whole-image pass sees them.
         """
         await self.prepare()
-        return await asyncio.to_thread(self._detect_crops_sync, image_bytes, crops)
+        return await asyncio.to_thread(
+            self._detect_crops_sync,
+            image_bytes,
+            crops,
+            confidence_threshold=confidence_threshold,
+        )
 
     def crop_size_for_dimensions(self, width: int, height: int) -> tuple[float, float] | None:
         """Normalized size of a square crop at the model input, if it shows 1.5x the detail."""
@@ -344,13 +328,24 @@ class YoloxDetector:
         dims = jpeg_dimensions(image_bytes)
         return self.crop_size_for_dimensions(*dims) if dims is not None else None
 
-    def _detect_sync(self, image_bytes: bytes) -> list[Detection]:
+    def _detect_sync(
+        self,
+        image_bytes: bytes,
+        *,
+        confidence_threshold: float | Mapping[str, float] | None = None,
+    ) -> list[Detection]:
         with Image.open(BytesIO(image_bytes)) as img:
             rgb = img.convert("RGB")
-        return self._detections(rgb, (0, 0, *rgb.size), rgb.size)
+        return self._detections(
+            rgb, (0, 0, *rgb.size), rgb.size, confidence_threshold=confidence_threshold
+        )
 
     def _detect_crops_sync(
-        self, image_bytes: bytes, crops: Sequence[tuple[float, float, float, float]],
+        self,
+        image_bytes: bytes,
+        crops: Sequence[tuple[float, float, float, float]],
+        *,
+        confidence_threshold: float | Mapping[str, float] | None = None,
     ) -> list[Detection]:
         with Image.open(BytesIO(image_bytes)) as img:
             rgb = img.convert("RGB")
@@ -364,7 +359,15 @@ class YoloxDetector:
             if right <= left or bottom <= top:
                 continue
             bounds = (left, top, right, bottom)
-            found.extend(self._detections(rgb.crop(bounds), bounds, (w, h), from_crop=True))
+            found.extend(
+                self._detections(
+                    rgb.crop(bounds),
+                    bounds,
+                    (w, h),
+                    from_crop=True,
+                    confidence_threshold=confidence_threshold,
+                )
+            )
         # Crops can overlap, so an object inside two of them is found twice.
         out: list[Detection] = []
         for obj_type in dict.fromkeys(d.object_type for d in found):
@@ -381,6 +384,7 @@ class YoloxDetector:
         size: tuple[int, int],
         *,
         from_crop: bool = False,
+        confidence_threshold: float | Mapping[str, float] | None = None,
     ) -> list[Detection]:
         """Run YOLOX on ``image``, which covers pixel ``bounds`` of a frame of ``size``."""
         crop_w, crop_h = image.size
@@ -410,7 +414,17 @@ class YoloxDetector:
         cls_ids = scores_mat.argmax(axis=1)
         scores = scores_mat[np.arange(scores_mat.shape[0]), cls_ids]
 
-        mask = scores >= self.confidence_threshold
+        threshold = self.confidence_threshold if confidence_threshold is None else confidence_threshold
+        if isinstance(threshold, Mapping):
+            if not threshold:
+                floor = self.confidence_threshold
+            elif all(t in threshold for t in ("person", "vehicle", "animal")):
+                floor = min(threshold.values())
+            else:
+                floor = min(self.confidence_threshold, *threshold.values())
+            mask = scores >= floor
+        else:
+            mask = scores >= threshold
         if not np.any(mask):
             return []
 
@@ -432,7 +446,13 @@ class YoloxDetector:
             mapped = _COCO_TO_PROTECT.get(cid)
             if mapped is None:
                 continue
-            grouped.setdefault(mapped[0], []).append(idx)
+            obj_type = mapped[0]
+            if isinstance(threshold, Mapping):
+                cutoff = threshold.get(obj_type, self.confidence_threshold)
+                # Match the precision of the vectorized threshold check above.
+                if scores_f[idx] < scores_f.dtype.type(cutoff):
+                    continue
+            grouped.setdefault(obj_type, []).append(idx)
 
         # Drop boxes under 12px at the historical 960px analyzer width. Scale the floor with the
         # frame so aiport.analyze_max_width=416/640 keeps the same normalized minimum size
@@ -662,13 +682,31 @@ class MotionGate:
         x1, y1, x2, y2 = bounds
         mx = int((x2 - x1) * 0.2)
         my = int((y2 - y1) * 0.2)
-        core = delta[y1 + my : y2 - my, x1 + mx : x2 - mx]
+        interior = np.s_[y1 + my : y2 - my, x1 + mx : x2 - mx]
+        core = delta[interior]
         # Exclude the candidate so a close-up object cannot cancel its own contrast.
         bg_shift = _outside_exposure_shift(delta, bounds)
         core_diff = np.abs(core - bg_shift)
-        if float(np.median(core_diff)) >= min_core_median:
+        if (
+            float(np.median(core_diff)) < min_core_median
+            and float(np.mean(core_diff >= pixel_delta)) < min_core_fraction
+        ):
+            return False
+        # Local lighting and haze can change brightness while preserving detail.
+        # Tiny or flat patches can't establish that the background is unchanged.
+        changed = core_diff >= min_core_median
+        count = np.count_nonzero(changed)
+        if self._prev is None or count < 64:
             return True
-        return float(np.mean(core_diff >= pixel_delta)) >= min_core_fraction
+        current = self._prev[interior]
+        background = current - core  # before this frame blended into the background
+        # Check the changed cells separately so a fixed highlight can't hide a real arrival.
+        now, before = (current, background) if count == core.size else (current[changed], background[changed])
+        if min(now.std(), before.std()) < 8.0:
+            return True
+        if count < core.size and np.corrcoef(now, before)[0, 1] < 0.80:
+            return True
+        return bool(np.corrcoef(current.ravel(), background.ravel())[0, 1] < 0.90)
 
     def motion_blobs(
         self,
@@ -2018,7 +2056,7 @@ class SmartDetectTracker:
                 holding and det.object_type == "person"
                 and wall_ms - first_seen_ms < _REENTRY_REVIEW_MS
             )
-            clipped = min(x1, y1, 1 - x2, 1 - y2) <= _REENTRY_BORDER
+            clipped = min(x1, y1, 1 - x2, 1 - y2) <= _FRAME_BORDER
             seen = appearance_signature(rgb, det.box_norm, det.object_type)
             for tid, tr in departed.items():
                 if tr.object_type != det.object_type or first_seen_ms <= tr.last_seen_ms:
@@ -2168,6 +2206,9 @@ class SmartDetectTracker:
                         tr.first_box_norm = det.box_norm
                 iou_anchor = _iou_norm(tr.anchor_box_norm, det.box_norm)
                 shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
+                resize_only = tr.object_type == "vehicle" and _vehicle_resized_in_place(
+                    tr.anchor_box_norm, det.box_norm
+                )
                 waking = False
                 if tr.stationary:
                     clip_moving = (
@@ -2176,7 +2217,9 @@ class SmartDetectTracker:
                         or box_motion_fn is None
                         or box_motion_fn(det.box_norm)
                     )
-                    if clip_moving and (iou_anchor < self.wake_iou or shift_anchor >= self.wake_shift):
+                    if clip_moving and not resize_only and (
+                        iou_anchor < self.wake_iou or shift_anchor >= self.wake_shift
+                    ):
                         tr.wake_hits += 1
                         waking = tr.wake_hits >= 2 or (
                             not det.clip_verified and (iou_anchor < 0.45 or shift_anchor >= 0.12)
@@ -2236,7 +2279,9 @@ class SmartDetectTracker:
                     continue
 
                 self._observe_geometry(tr, wall_ms)
-                moved = iou_anchor < self.stationary_iou or shift_anchor >= self.stationary_shift
+                moved = not resize_only and (
+                    iou_anchor < self.stationary_iou or shift_anchor >= self.stationary_shift
+                )
                 anchor_locked = False
                 if not tr.confirmed:
                     has_fg = (
@@ -2252,7 +2297,7 @@ class SmartDetectTracker:
                     ):
                         del self._tracks[best_tid]
                         continue
-                    clear_move = iou_anchor < 0.65 or shift_anchor >= self.wake_shift
+                    clear_move = not resize_only and (iou_anchor < 0.65 or shift_anchor >= self.wake_shift)
                     if not has_fg and not clear_move:
                         # Interior still matches the static background and the box has not
                         # translated (e.g. spiderweb, foliage, or codec glitch over a fixed patch).

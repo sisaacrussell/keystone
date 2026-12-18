@@ -196,6 +196,8 @@ docker run --rm -v "$data:/data" --entrypoint /app/ha-bin/keystone "$image" rese
 
 Pass `--target aikey` or `--target aiport` to reset only one virtual device, or `--dry-run` to preview which files will be removed. Restarting generates fresh MAC(s) and certificates. If Protect still shows the old cached MAC card, hard-refresh your browser and restart UniFi Protect to clear its stale discovery entry. Then adopt Keystone again in **UniFi Devices**. See [`keystone reset-adoption`](/docs/reference/cli/#reset-adoption) for every option.
 
+If you reset the **AI Port** on a site with a working **AI Key** and native UniFi cameras appear disabled in **Pair Camera** with *"This camera has been enhanced by AI Key."*, temporarily turn off Face Recognition and License Plate Recognition in **Settings → Intelligence**, pair the cameras to the AI Port, and turn both settings back on. See [AI Port pairing blocked by AI Key](/docs/troubleshooting/#aiport-enhanced-by-ai-key).
+
 ## Removing Keystone [#removing-keystone]
 
 While Keystone is running, remove the **AI Key** and any virtual **AI Ports** you used in **UniFi Protect → UniFi Devices**. Protect sends a `factoryReset` to each device. Keystone clears its adoption state, keeps its MAC address, and waits for adoption again. The AI Port also clears its camera pairings. Then stop and uninstall Keystone as below.

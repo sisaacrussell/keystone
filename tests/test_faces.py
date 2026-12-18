@@ -1609,3 +1609,53 @@ async def test_worker_passes_face_scan_rotations_only_for_configured_camera(work
     await worker._scan_faces_images([frame], camera_id="cam_tilted")
 
     assert calls == [(1, ()), (1, (60, 90)), (1, ()), (1, (60, 90))]
+
+
+def test_camera_confidence_threshold_config_parsing_and_validation(tmp_path: Path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        f"state_dir: {tmp_path}\n"
+        "device:\n  advertise_ip: 127.0.0.1\n"
+        "cameras:\n"
+        "  cam_default:\n"
+        "    name: Hall\n"
+        "  cam_tuned:\n"
+        "    name: Doorway\n"
+        "    confidence_threshold: 0.35\n"
+        "  cam_per_type:\n"
+        "    name: Cabin\n"
+        "    confidence_threshold:\n"
+        "      Person: 0.35\n"
+        "      vehicle: 0.85\n"
+        "  cam_null:\n"
+        "    confidence_threshold: null\n",
+        encoding="utf-8",
+    )
+    loaded = load_config(cfg_path, use_env=False)
+    assert loaded.cameras["cam_default"].confidence_threshold is None
+    assert loaded.cameras["cam_tuned"].confidence_threshold == 0.35
+    assert loaded.cameras["cam_per_type"].confidence_threshold == {"person": 0.35, "vehicle": 0.85}
+    assert loaded.cameras["cam_null"].confidence_threshold is None
+
+    for bad in (
+        0.04,
+        1.0,
+        True,
+        "low",
+        float("nan"),
+        float("inf"),
+        {},
+        {"car": 0.5},
+        {"package": 0.5},
+        {1: 0.5},
+        {"person": None},
+        {"person": True},
+        {"person": 0.04},
+        {"person": 1.0},
+        {"Person": 0.35, "person": 0.45},
+    ):
+        prog = Config(state_dir=tmp_path)
+        prog.device.advertise_ip = "127.0.0.1"
+        prog.cameras["cam_bad"] = CameraContextConfig(confidence_threshold=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match=r"cameras\.cam_bad\.confidence_threshold"):
+            prog.resolve_defaults()

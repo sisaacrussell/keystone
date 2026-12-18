@@ -54,8 +54,8 @@ Protect discovers an unadopted AI Key exclusively via **UDP port `10001`**.
 UniFi Protect 7.4.118 and later refuse AI Key and AI Port connections whose MAC address does not use a Ubiquiti OUI prefix. Newer Keystone releases generate Ubiquiti-prefixed MACs automatically for fresh installs and after a reset, but installs adopted on an older Keystone release keep their persisted locally administered MAC until reset.
 
 1. Upgrade Keystone to the latest release (and clear `device.mac` / `aiport.mac` if you previously pinned a non-Ubiquiti MAC).
-2. Stop Keystone, run `keystone reset-adoption --keep-tls-pins --yes` (or pass `--target aikey` / `--target aiport` if only one virtual device needs a new MAC, which also keeps controller TLS pins), and start Keystone again. Platform commands for Docker, Linux/Proxmox, macOS, and Home Assistant are in [Resetting adoption](/docs/after-adoption/#resetting-adoption). Downloaded models, your face gallery, activity history, and search index are preserved.
-3. Adopt the new **AI Key** (and **AI Port**, if enabled) in **UniFi Protect → UniFi Devices**, re-pair any AI Port cameras, and remove the old offline device card(s) in Protect.
+2. Stop Keystone and run `keystone reset-adoption --keep-tls-pins --yes`. The log warning names the directory to pass with `--state-dir`. To reset one virtual device, add `--target aikey` or `--target aiport`. Then start Keystone again. See [Resetting adoption](/docs/after-adoption/#resetting-adoption) for commands for your install. Downloaded models, your face gallery, activity history, and search index are preserved.
+3. Adopt the new **AI Key** (and **AI Port**, if enabled) in **UniFi Protect → UniFi Devices**, re-pair any AI Port cameras (if native UniFi cameras show disabled checkboxes with *"This camera has been enhanced by AI Key."*, see [AI Port pairing blocked by AI Key](#aiport-enhanced-by-ai-key)), and remove the old offline device card(s) in Protect.
 
 ## "Connected to another console" or "Reassign this device" [#reset-adoption]
 
@@ -70,9 +70,21 @@ docker compose up -d
 
 For Linux/Proxmox, macOS LaunchDaemons, and targeted `--target aikey` / `--target aiport` resets, see [Resetting adoption](/docs/after-adoption/#resetting-adoption). If Protect still caches the old MAC card, hard-refresh your browser and restart UniFi Protect.
 
+If AI Port adoption fails and Protect hides the device (`canAdopt=false` with no **Forget** button), stop Keystone, clear `aiport.mac` if you pinned it, and run `keystone reset-adoption --target aiport --yes` against Keystone's active state directory. Restart Keystone to generate a fresh MAC, then adopt the new device in Protect.
+
+### AI Port pairing blocked ("This camera has been enhanced by AI Key") [#aiport-enhanced-by-ai-key]
+
+On a site with a working **AI Key**, resetting or re-adopting the **AI Port** leaves native UniFi cameras temporarily claimed by the AI Key's Legacy Camera Enhancement. In **AI Port → Pair Camera**, those cameras appear with disabled checkboxes and the tooltip *"This camera has been enhanced by AI Key."* Protect manages this claim site-wide in **Intelligence** rather than on either device page:
+
+1. In UniFi Protect, open **Settings → Intelligence** and temporarily turn **off** Face Recognition and License Plate Recognition.
+2. Open the **AI Port → Pair Camera**, select the cameras (the checkboxes are now enabled), and save.
+3. Return to **Settings → Intelligence** and turn Face Recognition and License Plate Recognition back **on**.
+
 ## Port 443 conflict with the Virtual AI Port (TrueNAS / NAS hosts) [#port-443]
 
-UniFi Protect hardcodes **TCP `443`** for AI Port adoption, `TCP 8080` for AI Key adoption, and `TCP 5432` for Find Anything — changing `aiport.mgmt_port` alone will fail adoption.
+UniFi Protect hardcodes **TCP `443`** for AI Port adoption over HTTPS, `TCP 8080` for AI Key adoption, and `TCP 5432` for Find Anything. Changing `aiport.mgmt_port` alone will fail HTTPS adoption.
+
+If `keystone doctor` warns about `aiport.firmware_version`, restore the default `5.0.0`. Versions below `4.9.2` fall back to HTTP on TCP `80` during adoption.
 
 - **TrueNAS SCALE:** Either move the TrueNAS Web UI HTTPS port off `443` (e.g. `9443`, leaving HTTP-to-HTTPS redirect off if you host HTTP apps) or run `ghcr.io/seearms/keystone-aio` on its own LAN IP via Docker `macvlan`. See [TrueNAS SCALE](/docs/install/docker/#truenas-scale).
 - **OMV / Synology / Portainer / Kubernetes:** Give `keystone-aio` a dedicated LAN IP (`macvlan`, Multus, or `LoadBalancer` with `externalTrafficPolicy: Local`). See [Kubernetes and dedicated IPs](/docs/networking/kubernetes-and-dedicated-ips/).

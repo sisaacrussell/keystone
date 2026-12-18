@@ -20,7 +20,7 @@ Keystone's native installer, `install.sh`, sets up Keystone as a systemd service
 ```bash
 (
   set -e
-  release=v0.1.14
+  release=v0.1.15
   case "$release" in
     v0.1.[012]) echo "Use the Debian instructions inside an existing container for $release." >&2; exit 1 ;;
   esac
@@ -68,7 +68,7 @@ Other options, including the vision server and feature switches for unattended i
 ```bash
 (
   set -e
-  release=v0.1.14
+  release=v0.1.15
   installer=$(mktemp)
   trap 'rm -f "$installer"' EXIT
   curl -fsSL "https://raw.githubusercontent.com/seeARMS/keystone/${release}/scripts/install.sh" -o "$installer"

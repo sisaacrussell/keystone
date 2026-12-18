@@ -140,7 +140,9 @@ class _CropDetector:
         self.crop_finds = crop_finds
         self.nms_threshold = 0.45
         self.detect = AsyncMock(return_value=list(whole_finds or []))
-        self.detect_crops = AsyncMock(side_effect=lambda _image, _crops: list(self.crop_finds))
+        self.detect_crops = AsyncMock(
+            side_effect=lambda _image, _crops, **_kwargs: list(self.crop_finds)
+        )
 
     async def prepare(self) -> None:
         return None
@@ -745,7 +747,7 @@ async def test_onvif_alarm_mode_captures_quiet_ref_and_direct_rtsp_lag_sheds_cro
     lag_detector = _CropDetector([_det(SQUIRREL, 0.72)])
     mono = [100.0]
 
-    async def slow_detect(_frame):
+    async def slow_detect(_frame, **_kwargs):
         # Simulate slow inference (7s at 1 fps -> 5s lag by frame 3) with frames ready in stdout.
         mono[0] += 7.0
         return []

@@ -112,7 +112,9 @@ class _FakeDetector:
     async def prepare(self) -> None:
         return None
 
-    async def detect(self, image_bytes: bytes) -> list[Detection]:
+    async def detect(
+        self, image_bytes: bytes, *, confidence_threshold: float | None = None
+    ) -> list[Detection]:
         return []
 
 
@@ -934,6 +936,7 @@ async def test_app_wires_embedder_into_aiport_service(tmp_path: Path, monkeypatc
     class _NoopService:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             self.recent_events: list[Any] = []
+            self.animal_reid = None
 
         async def start(self) -> None:
             return None

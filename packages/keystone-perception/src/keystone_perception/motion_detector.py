@@ -22,6 +22,16 @@ from .types import BoundingBox
 MOTION_LABEL = "motion"
 # Greatest normalized center distance between one frame's box and the next on the same track.
 _MAX_TRACK_STEP = 0.25
+# A vehicle alone in its frame can cross most of the view between sparse frames, or be missed in
+# one of them. It continues the only vehicle track when it keeps that track's vertical band, scale
+# and direction, moves at least _MIN_TRAVEL, and (with timestamps) follows within _MAX_WIDE_GAP_MS.
+_WIDE_STEP_LABELS = frozenset({"vehicle"})
+_MIN_TRAVEL = 0.1
+_MAX_WIDE_SCALE = 2.0
+# Perspective can change height quickly on an angled road. Only relax scale on close adjacent samples.
+_MAX_ADJACENT_SCALE = 2.6
+_MAX_ADJACENT_GAP_MS = 2_000
+_MAX_WIDE_GAP_MS = 10_000
 
 
 def _luma_grid(image: bytes, grid: tuple[int, int]) -> np.ndarray:
@@ -64,32 +74,71 @@ def _components(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
     return found
 
 
-def link_tracks(per_frame: list[list[BoundingBox]]) -> list[list[BoundingBox]]:
-    """Give each box the track of the nearest same-label box in the previous frame, or a new track."""
+def _center_y(box: BoundingBox) -> float:
+    return (box.y1 + box.y2) / 2
+
+
+def _wide_step(box: BoundingBox, last: BoundingBox, gap_ms: float | None, start_x: float, *, adjacent: bool) -> bool:
+    """Whether a sole vehicle continues the sole vehicle track whose latest box is ``last``."""
+    close = adjacent and gap_ms is not None and 0 < gap_ms <= _MAX_ADJACENT_GAP_MS
+    scale_limit = _MAX_ADJACENT_SCALE if close else _MAX_WIDE_SCALE
+    dx = box.center_x - last.center_x
+    h, last_h = box.y2 - box.y1, last.y2 - last.y1
+    return (
+        abs(dx) >= _MIN_TRAVEL
+        and abs(_center_y(box) - _center_y(last)) <= min(_MAX_TRACK_STEP, max(h, last_h))
+        and min(h, last_h) > 0
+        and max(h, last_h) / min(h, last_h) <= scale_limit
+        # A track that already moved one way does not jump back across the view.
+        and (last.center_x - start_x) * (1 if dx > 0 else -1) > -_MIN_TRAVEL
+        and (gap_ms is None or gap_ms <= _MAX_WIDE_GAP_MS)
+    )
+
+
+def link_tracks(
+    per_frame: Sequence[Sequence[BoundingBox]], timestamps_ms: Sequence[float] | None = None
+) -> list[list[BoundingBox]]:
+    """Give each box the track of the nearest same-label box in the previous frame, or a new track.
+
+    A vehicle alone in its frame may also continue the only vehicle track of the previous one or
+    two frames across a wide step (see ``_WIDE_STEP_LABELS``). ``timestamps_ms``, one per frame,
+    bounds the time such a step may span. Boxes in one frame never share a track.
+    """
     linked: list[list[BoundingBox]] = []
-    previous: list[BoundingBox] = []
+    start_x: dict[int | None, float] = {}
     next_id = 1
-    for boxes in per_frame:
+    for i, boxes in enumerate(per_frame):
         current: list[BoundingBox] = []
-        free = list(previous)
+        free = list(linked[-1]) if linked else []
         for box in sorted(boxes, key=lambda b: -(b.x2 - b.x1) * (b.y2 - b.y1)):
-            cy = (box.y1 + box.y2) / 2
+            cy = _center_y(box)
             nearest = min(
                 (p for p in free if p.label == box.label),
-                key=lambda p: (p.center_x - box.center_x) ** 2 + ((p.y1 + p.y2) / 2 - cy) ** 2,
+                key=lambda p: (p.center_x - box.center_x) ** 2 + (_center_y(p) - cy) ** 2,
                 default=None,
             )
+            track = None
             if nearest is not None and (
                 abs(nearest.center_x - box.center_x) <= _MAX_TRACK_STEP
-                and abs((nearest.y1 + nearest.y2) / 2 - cy) <= _MAX_TRACK_STEP
+                and abs(_center_y(nearest) - cy) <= _MAX_TRACK_STEP
             ):
                 free.remove(nearest)
                 track = nearest.track_id
-            else:
+            elif box.label in _WIDE_STEP_LABELS and sum(b.label == box.label for b in boxes) == 1:
+                # The latest of the previous two frames that saw this label, if it saw one such box.
+                for j in range(i - 1, max(i - 3, -1), -1):
+                    if seen := [b for b in linked[j] if b.label == box.label]:
+                        gap = None if timestamps_ms is None else timestamps_ms[i] - timestamps_ms[j]
+                        if len(seen) == 1 and _wide_step(
+                            box, seen[0], gap, start_x[seen[0].track_id], adjacent=j == i - 1
+                        ):
+                            track = seen[0].track_id
+                        break
+            if track is None:
                 track, next_id = next_id, next_id + 1
+                start_x[track] = box.center_x
             current.append(replace(box, track_id=track))
         linked.append(current)
-        previous = current
     return linked
 
 
@@ -110,6 +159,8 @@ class MotionDiffDetector:
     three or more frames. A single frame without a reference yields no boxes. Exposure changes
     are compensated with the same global gain fit the reflection check uses.
     """
+
+    relink_tracks = True
 
     def __init__(
         self,

@@ -350,6 +350,11 @@ def reset_adoption_state(
         raise ValueError(f"Refusing to modify symlinked state_dir: {state_dir}")
 
     resolved = expanded.resolve()
+    if not resolved.exists():
+        raise ValueError(
+            f"state directory {resolved} does not exist; pass --state-dir with the directory "
+            "Keystone runs with (/var/lib/keystone for the Linux installer)"
+        )
     if clear_tls_pins is None:
         clear_tls_pins = target == "all"
 
@@ -621,7 +626,7 @@ def _cmd_announce(args: argparse.Namespace) -> int:
     failed = False
     for model, target in targets:
         try:
-            dest_ip, dest_port = send_discovery_announce(target, host, int(port))
+            dest_ip, dest_port = send_discovery_announce(target, host, int(port), source_port=cfg.device.discovery_port)
         except (OSError, ValueError) as exc:
             print(
                 f"announce: failed to send discovery packet for {target.hostname} ({target.mac}): {exc}",

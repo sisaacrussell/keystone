@@ -276,6 +276,40 @@ async def test_audio_refresh_preserves_header_failure_cooldown(monkeypatch, ffmp
         await relay.stop()
 
 
+async def test_video_only_fallback_retries_audio_while_healthy(monkeypatch, ffmpeg_launches):
+    real_sleep = asyncio.sleep
+
+    async def no_wait(_delay: float) -> None:
+        await real_sleep(0)
+
+    sleep = AsyncMock(side_effect=no_wait)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    relay = make_relay(audio_header_timeout=0.05, audio_retry_cooldown=0, local_consumers_wanted=lambda: True)
+    relay.subscribe_local()
+    try:
+        async with asyncio.timeout(5):
+            for failures in range(1, aiport_flv._LIVE_AUDIO_RETRY_LIMIT + 2):
+                with_audio = await ffmpeg_launches.get()
+                assert "-c:a" in with_audio.args  # No audio header ever arrives, so the relay falls back.
+                video_only = await ffmpeg_launches.get()
+                assert "-an" in video_only.args
+                assert relay._audio_header_failures == failures
+                # Healthy video: without a live retry this stream would never come back with audio.
+                video_only.stdout.feed_data(_FLV_HEADER)
+                video_only.tag(_VIDEO, _AVC_SEQUENCE, 0)
+                video_only.tag(_VIDEO, _KEYFRAME, 0)
+                video_only.tag(_VIDEO, _INTERFRAME, 50)
+                video_only.tag(_VIDEO, _KEYFRAME, 100)  # The retry waits for the next GOP.
+            # Past the limit a camera with no usable audio keeps its stream; reconnects still retry.
+            video_only.tag(_VIDEO, _INTERFRAME, 150)
+            await real_sleep(0.1)
+        assert ffmpeg_launches.empty()
+        video_only.terminate.assert_not_called()
+        assert sleep.await_args_list.count(((0.0,),)) == aiport_flv._LIVE_AUDIO_RETRY_LIMIT
+    finally:
+        await relay.stop()
+
+
 async def test_relay_reconnects_when_video_stops_but_audio_continues(monkeypatch, ffmpeg_launches):
     now = 100.0
     monkeypatch.setattr(aiport_flv, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))

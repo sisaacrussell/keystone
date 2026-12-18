@@ -105,6 +105,18 @@ Only new Protect video caption jobs supply clips. For events up to 30 seconds Ke
 
 Useful `/api/status` fields include `search.semanticIndex.ready` (false with zero tags while the search index loads at startup), `embeddings.modelProfile` (the active Find Anything model profile) and the AI Port's per-camera `framesAnalyzed` and `eventsEmitted` counters, which reset on restart.
 
+## Perception API
+
+The dashboard and standalone perception server accept these JSON POST requests. Each result includes `duration_ms`. Send `Content-Type: application/json`. Without a bearer token configured, the dashboard rejects cross-origin browser requests. The dashboard applies `web.allowed_clients` and the same optional `KEYSTONE_EVENT_CLIP_TOKEN` bearer check as clip playback. Configure both before allowing network access. Otherwise anyone who can reach the dashboard can submit media and use the configured model, including paid providers. Keep the standalone server on a trusted network.
+
+On the dashboard, `/v1/detect-diff` and subject grounding in `/v1/extract-frame` require `aiport.enabled: true` (default `false`). For standalone YOLOX, install `keystone-perception[onnx]` and set `PERCEPTION_MODEL_DIR` to a writable model directory. Frame extraction without grounding works without YOLOX.
+
+- **`/v1/detect-diff`** takes `current_image_base64` and optionally `baseline_image_base64` (4 MiB each). YOLOX returns `active_subjects` and `static_subjects` with kind, label, confidence and normalized corners. A same-kind overlap at or above `iou_threshold` (0.1–0.95, default 0.55) counts as static.
+- **`/v1/extract-frame`** takes `video_base64` (MP4 up to 10 MiB), `timestamp_sec` (0–600) and optional `max_width` (160–1920, default 1280). Install FFmpeg and ffprobe. The result contains `image_base64`, `mime_type`, `width` and `height`. Passing `subject_kind` adds a normalized `thumbnail_region` or null. YOLOX can ground `person`, `vehicle` and `animal`. For `package` and `none`, the region is null. An optional `hint_box` with normalized `x`, `y`, `w` and `h` guides selection. Set `return_subject_crop` to true for a JPEG of the detected region or fallback hint, with `crop_padding` per side (0–0.5, default 0.15). When available, the crop uses the fields `subject_crop_base64`, `subject_crop_mime_type`, `subject_crop_width` and `subject_crop_height`.
+- **`/v1/vlm/json`** sends a required `prompt` (up to 32,000 characters) and optional `system_prompt`, JSON Schema object `schema`, `schema_name` (default `daymark_response`) and `images` to the configured HTTP vision provider. Supply up to 12 JPEGs of 4 MiB each with `image_base64`, `mime_type` and optional `label`. Set `max_tokens` (64–8192, default 1200) and `temperature` (0–2, default 0.1). The result includes parsed JSON in `data`, `model`, `provider` and `usage` with `input_tokens` and `output_tokens` (zero when unreported).
+
+Instead of inline images or video for diff and extraction, use `current_media_url`, `baseline_media_url` or `media_url` under `http://media.internal/`. Redirects are disabled. Invalid requests return 400, upstream failures and unreadable model answers return 502, and unavailable models return 503.
+
 ## Activity history [#activity-history]
 
 Keystone keeps 30 days of activity in `<state_dir>/activity.sqlite3`. Only the 20 most recent entries can retain thumbnail images. Keep the state directory across upgrades and restarts (Docker Compose already mounts it). History starts with the first run of a version that supports it. Events discarded by an older version are unavailable.
